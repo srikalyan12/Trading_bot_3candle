@@ -410,12 +410,40 @@ class NiftyCascadingBotEngine:
             )
             self.save_state()
 
+    def _check_day_rollover(self, dt: datetime.datetime):
+        cur_day = dt.date().isoformat()
+        if cur_day != self.today_str:
+            with self.lock:
+                self.today_str = cur_day
+                self.state_file = f"bot_state_{self.today_str}.json"
+                self.candle_builder = FiveMinCandleBuilder(self.on_5min_candle_close)
+                self.reset_day()
+                self.add_log(f"New trading day ({self.today_str}) -> Auto-reset to Stage 0.", "INFO")
+                self.save_state()
+
+    def _check_paper_option_sl_target(self):
+        if self.mode != "PAPER" or not self.in_position or not self.active_symbol:
+            return
+        if not self.broker.client or not self.broker.connected:
+            return
+        opt_ltp = self.broker.get_ltp(self.active_symbol, is_next_strike=False)
+        if opt_ltp <= self.sl_price:
+            self.add_log(f"[PAPER AUTO-SL] {self.active_symbol} LTP ₹{opt_ltp} <= SL ₹{self.sl_price}", "WARN")
+            self.on_option_exit_event("SL_HIT")
+        elif opt_ltp >= self.target_price:
+            self.add_log(f"[PAPER AUTO-TARGET] {self.active_symbol} LTP ₹{opt_ltp} >= Target ₹{self.target_price}", "SUCCESS")
+            self.on_option_exit_event("TARGET_HIT")
+
     def handle_live_tick(self, dt: datetime.datetime, ltp: float, source: str = "WS"):
+        if source != "SIM":
+            self._check_day_rollover(dt)
         self.last_tick_time = dt.strftime("%H:%M:%S")
         self.last_tick_source = source
         self.tick_count += 1
         self.candle_builder.update_tick(dt, ltp)
         self.on_spot_tick(dt, ltp)
+        if source != "SIM":
+            self._check_paper_option_sl_target()
 
     def handle_live_order_fill(self, order_id: str):
         if order_id == self.tgt_order_id:
@@ -509,14 +537,6 @@ class NiftyCascadingBotEngine:
                         elif ltp <= short_trig:
                             self._enter_option("SHORT", ltp, reversal_spot=long_trig)
 
-            elif self.trades_today == 1 and not self.in_position and self.spot_reversal_level is not None:
-                if self.trade1_dir == "LONG" and ltp <= self.spot_reversal_level:
-                    self.add_log(f"Spot Reversal Level ({self.spot_reversal_level}) breached -> Triggering Trade 2 SHORT", "WARN")
-                    self._enter_option("SHORT", ltp, reversal_spot=None)
-                elif self.trade1_dir == "SHORT" and ltp >= self.spot_reversal_level:
-                    self.add_log(f"Spot Reversal Level ({self.spot_reversal_level}) breached -> Triggering Trade 2 LONG", "WARN")
-                    self._enter_option("LONG", ltp, reversal_spot=None)
-
     def _enter_option(self, direction: str, spot_ltp: float, reversal_spot: Optional[float]):
         trade_num = self.trades_today + 1
         lots = self.base_lots if trade_num == 1 else self.rev_lots
@@ -578,11 +598,14 @@ class NiftyCascadingBotEngine:
                 self.realized_pnl += pnl
                 self.in_position = False
                 self.add_log(f"SL HIT on Trade {self.trades_today}. P&L: ₹{pnl:,.0f}", "WARN")
-                if self.trades_today >= 2:
+                if self.trades_today == 1 and not self.day_done:
+                    rev_dir = "SHORT" if self.trade1_dir == "LONG" else "LONG"
+                    cur_spot = self.spot_ltp if self.spot_ltp > 0 else self.broker.fetch_spot_now()
+                    self.add_log(f"Immediate Reversal -> Firing Trade 2 ({self.rev_lots}L) {rev_dir} @ Spot={cur_spot}", "WARN")
+                    self._enter_option(rev_dir, cur_spot, reversal_spot=None)
+                else:
                     self.day_done = True
                     self.add_log("Max 2 trades exhausted. Day Closed.", "WARN")
-            self.save_state()
-
     def _emergency_exit(self, reason: str):
         if self.in_position and self.active_symbol:
             self.broker.cancel_order(self.sl_order_id, self.mode)
