@@ -97,6 +97,7 @@ class KotakNeoAdapter:
         self.poller_running = False
         self.ucc = ""
         self.weekly_expiry_prefix = ""
+        self.available_margin: Optional[float] = None
         self.option_tokens: Dict[str, str] = {}
         self.on_spot_tick_cb = None
         self.on_order_fill_cb = None
@@ -118,6 +119,7 @@ class KotakNeoAdapter:
             self.connected = True
             self.ucc = req.ucc
             self.weekly_expiry_prefix = "NIFTY_SIM"
+            self.available_margin = 500000.0
             return {
                 "status": "connected_paper_only",
                 "ucc": req.ucc,
@@ -131,6 +133,7 @@ class KotakNeoAdapter:
             self.client.totp_validate(mpin=req.mpin)
             self.connected = True
             self.ucc = req.ucc
+            self.fetch_margin()
             self._load_nifty_option_chain()
             self._start_market_data_engine()
             return {
@@ -236,6 +239,22 @@ class KotakNeoAdapter:
 
             threading.Thread(target=active_1sec_fetcher, daemon=True).start()
             logger.info("Started Dual-Feed Engine: Live WebSocket + Guaranteed 1-Second Active Fetcher.")
+
+    def fetch_margin(self) -> Optional[float]:
+        if not self.client or not self.connected:
+            return self.available_margin
+        try:
+            res = self.client.limits()
+            data = res[0] if isinstance(res, list) and res else (res.get("data", res) if isinstance(res, dict) else {})
+            if isinstance(data, list) and data:
+                data = data[0]
+            for key in ("Net", "net", "AvailableMargin", "availableMargin", "cash", "CollateralValue"):
+                if isinstance(data, dict) and key in data and data[key] not in (None, ""):
+                    self.available_margin = round(float(str(data[key]).replace(",", "")), 2)
+                    return self.available_margin
+        except Exception as e:
+            logger.warning(f"Margin fetch warning: {e}")
+        return self.available_margin
 
     def fetch_spot_now(self) -> float:
         if self.client and self.connected:
@@ -621,12 +640,25 @@ class NiftyCascadingBotEngine:
             self.day_done = True
             self.save_state()
 
+    def switch_to_manual(self):
+        with self.lock:
+            self.armed = False
+            self.in_position = False
+            self.day_done = True
+            self.add_log(
+                f"SWITCHED TO MANUAL MODE: Bot disarmed & locked for today. "
+                f"Manage open position ({self.active_symbol or 'None'}) and broker SL/Target orders directly in Kotak Neo terminal.",
+                "WARN"
+            )
+            self.save_state()
+
     def snapshot(self) -> Dict[str, Any]:
         return {
             "broker_connected": self.broker.connected,
             "ws_running": self.broker.ws_running,
             "poller_running": self.broker.poller_running,
             "ucc": self.broker.ucc,
+            "available_margin": self.broker.available_margin,
             "expiry": self.broker.weekly_expiry_prefix,
             "mode": self.mode,
             "armed": self.armed,
@@ -674,6 +706,12 @@ def api_login(req: LoginRequest):
     bot_engine.add_log(f"Kotak Neo Connected (UCC: {req.ucc}) | 1-Sec Active Fetcher + WS Started", "SUCCESS")
     return res
 
+@app.post("/api/refresh-margin")
+def api_refresh_margin():
+    m = broker_adapter.fetch_margin()
+    bot_engine.add_log(f"Refreshed Available Margin: ₹{m:,.2f}" if m is not None else "Margin unavailable", "INFO")
+    return bot_engine.snapshot()
+
 @app.post("/api/test-quote")
 def api_test_quote():
     ltp = broker_adapter.fetch_spot_now()
@@ -689,6 +727,11 @@ def api_configure(req: ConfigRequest):
 @app.post("/api/kill-switch")
 def api_kill_switch():
     bot_engine.kill_switch()
+    return bot_engine.snapshot()
+
+@app.post("/api/manual-mode")
+def api_manual_mode():
+    bot_engine.switch_to_manual()
     return bot_engine.snapshot()
 
 @app.post("/api/reset-day")

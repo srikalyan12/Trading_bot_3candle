@@ -8,14 +8,15 @@ export default function App() {
   const [state, setState] = useState(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [loginForm, setLoginForm] = useState({
-    consumer_key: "",
-    mobile_number: "+91",
-    ucc: "",
+    consumer_key: "a9bbb76a-85ad-4f4f-a143-001a78d8d143",
+    mobile_number: "+919789808186",
+    ucc: "Y2I1Y",
     totp: "",
     mpin: "",
     proxy_url: "",
   });
   const [baseLots, setBaseLots] = useState(4);
+  const [revLots, setRevLots] = useState(6);
   const [mode, setMode] = useState("PAPER");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -77,6 +78,22 @@ export default function App() {
     }
   };
 
+  const handleRefreshMargin = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/refresh-margin`, { method: "POST" });
+      setState(await res.json());
+    } catch (err) {
+      setError("Failed to refresh margin");
+    }
+  };
+
+  const handleSelectMode = (targetMode) => {
+    if (targetMode === "LIVE" && mode !== "LIVE") {
+      if (!window.confirm("WARNING: Enable REAL MONEY live orders on Kotak Neo?")) return;
+    }
+    setMode(targetMode);
+  };
+
   const handleArmBot = async (armState) => {
     try {
       const res = await fetch(`${API_BASE}/api/configure`, {
@@ -104,6 +121,12 @@ export default function App() {
   const handleKillSwitch = async () => {
     if (!window.confirm("EMERGENCY KILL SWITCH: Close all open positions and halt bot for today?")) return;
     const res = await fetch(`${API_BASE}/api/kill-switch`, { method: "POST" });
+    setState(await res.json());
+  };
+
+  const handleManualMode = async () => {
+    if (!window.confirm("SWITCH TO MANUAL: Disarm bot and stop automated Trade 2 reversals? Your open position and broker SL/Target orders will remain untouched for you to manage in Kotak Neo.")) return;
+    const res = await fetch(`${API_BASE}/api/manual-mode`, { method: "POST" });
     setState(await res.json());
   };
 
@@ -202,17 +225,35 @@ export default function App() {
 
         <div style={styles.card}>
           <h2 style={styles.cardTitle}>2. Daily Lot Sizing &amp; Session Controls</h2>
-          <div style={styles.controlRow}>
-            <label style={styles.label}>Lot Tier (Trade 1 &rarr; Trade 2 SAR):</label>
-            <select
-              style={styles.input}
-              value={baseLots}
-              onChange={(e) => setBaseLots(Number(e.target.value))}
-            >
-              <option value={4}>4 Lots (260 Qty) &rarr; 6 Lots (390 Qty) [Active]</option>
-              <option value={2}>2 Lots (130 Qty) &rarr; 3 Lots (195 Qty)</option>
-              <option value={1}>1 Lot (65 Qty) &rarr; 2 Lots (130 Qty) [Test]</option>
-            </select>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", marginBottom: "12px" }}>
+            <div>
+              <label style={styles.label}>Trade 1 Lots:</label>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                style={styles.input}
+                value={baseLots}
+                onChange={(e) => setBaseLots(Math.max(1, Number(e.target.value)))}
+              />
+              <div style={{ fontSize: "11.5px", color: "#38bdf8", marginTop: "4px" }}>
+                Trade 1 Qty: <strong>{baseLots * 65}</strong> (65/lot)
+              </div>
+            </div>
+            <div>
+              <label style={styles.label}>Trade 2 Lots (On T1 SL Reversal):</label>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                style={styles.input}
+                value={revLots}
+                onChange={(e) => setRevLots(Math.max(1, Number(e.target.value)))}
+              />
+              <div style={{ fontSize: "11.5px", color: "#f59e0b", marginTop: "4px" }}>
+                Trade 2 Qty: <strong>{revLots * 65}</strong> (65/lot)
+              </div>
+            </div>
           </div>
 
           <div style={styles.controlRow}>
@@ -220,27 +261,30 @@ export default function App() {
             <div style={{ display: "flex", gap: "10px" }}>
               <button
                 type="button"
-                onClick={() => setMode("PAPER")}
+                onClick={() => handleSelectMode("PAPER")}
                 style={mode === "PAPER" ? styles.btnAmber : styles.btnOutline}
               >
-                PAPER TRADING
+                Paper Mode (Practice)
               </button>
               <button
                 type="button"
-                onClick={() => setMode("LIVE")}
+                onClick={() => handleSelectMode("LIVE")}
                 style={mode === "LIVE" ? styles.btnDanger : styles.btnOutline}
               >
-                LIVE ORDERS
+                Live Mode (Real Money)
               </button>
             </div>
           </div>
 
           <div style={{ display: "flex", gap: "10px", marginTop: "16px" }}>
-            <button type="button" onClick={() => handleArmBot(true)} style={styles.btnSuccess}>
-              ARM BOT FOR 09:15 OPEN
+            <button type="button" onClick={() => handleArmBot(!state.armed)} style={state.armed ? styles.btnAmber : styles.btnSuccess}>
+              {state.armed ? "BOT RUNNING (Click to Pause)" : "START AUTO-TRADING"}
+            </button>
+            <button type="button" onClick={handleManualMode} style={styles.btnManual}>
+              SWITCH TO MANUAL
             </button>
             <button type="button" onClick={handleKillSwitch} style={styles.btnKill}>
-              EMERGENCY SQUARE-OFF &amp; STOP
+              EXIT ALL &amp; STOP
             </button>
           </div>
         </div>
@@ -310,14 +354,25 @@ export default function App() {
           <h2 style={styles.cardTitle}>4. Live Option Execution &amp; Daily P&amp;L</h2>
           <div style={styles.metricsRow}>
             <div style={styles.metricBox}>
+              <div style={styles.metricLabel}>AVAILABLE MARGIN</div>
+              <div style={{ ...styles.metricVal, color: "#38bdf8" }}>
+                {state.available_margin != null ? `₹${Number(state.available_margin).toLocaleString("en-IN")}` : "—"}
+              </div>
+              <button type="button" onClick={handleRefreshMargin} style={{ ...styles.btnOutline, padding: "2px 8px", fontSize: "10.5px", marginTop: "4px" }}>
+                Refresh Margin
+              </button>
+            </div>
+            <div style={styles.metricBox}>
               <div style={styles.metricLabel}>REALIZED P&amp;L</div>
               <div style={{ ...styles.metricVal, color: state.realized_pnl >= 0 ? "#10b981" : "#ef4444" }}>
                 &#8377;{state.realized_pnl.toLocaleString("en-IN")}
               </div>
             </div>
             <div style={styles.metricBox}>
-              <div style={styles.metricLabel}>SAR REVERSAL SPOT</div>
-              <div style={styles.metricValSmall}>{state.spot_reversal_level ?? "None"}</div>
+              <div style={styles.metricLabel}>ACTIVE MODE</div>
+              <div style={{ ...styles.metricValSmall, color: state.mode === "LIVE" ? "#ef4444" : "#f59e0b" }}>
+                {state.mode === "LIVE" ? "LIVE (REAL)" : "PAPER (SAFE)"}
+              </div>
             </div>
           </div>
 
@@ -387,6 +442,7 @@ const styles = {
   label: { display: "block", fontSize: "12px", color: "#94a3b8", marginBottom: "6px" },
   btnPrimary: { backgroundColor: "#38bdf8", color: "#0b0f17", border: "none", padding: "9px 14px", borderRadius: "6px", fontWeight: "bold", cursor: "pointer" },
   btnSuccess: { backgroundColor: "#10b981", color: "#0b0f17", border: "none", padding: "9px 14px", borderRadius: "6px", fontWeight: "bold", cursor: "pointer", flex: 1 },
+  btnManual: { backgroundColor: "#3b82f6", color: "#fff", border: "none", padding: "9px 14px", borderRadius: "6px", fontWeight: "bold", cursor: "pointer", flex: 1 },
   btnKill: { backgroundColor: "#ef4444", color: "#fff", border: "none", padding: "9px 14px", borderRadius: "6px", fontWeight: "bold", cursor: "pointer", flex: 1 },
   btnAmber: { backgroundColor: "#f59e0b", color: "#0b0f17", border: "none", padding: "7px 12px", borderRadius: "6px", fontWeight: "bold", cursor: "pointer" },
   btnDanger: { backgroundColor: "#ef4444", color: "#fff", border: "none", padding: "7px 12px", borderRadius: "6px", fontWeight: "bold", cursor: "pointer" },
