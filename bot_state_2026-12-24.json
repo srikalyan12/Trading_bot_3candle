@@ -1,0 +1,181 @@
+{
+  "lot_size": 65,
+  "base_lots": 4,
+  "rev_lots": 6,
+  "mode": "PAPER",
+  "armed": false,
+  "today_str": "2026-12-24",
+  "stage": 3,
+  "spot_ltp": 23998.0,
+  "last_tick_time": "09:45:00",
+  "last_tick_source": "SIM",
+  "tick_count": 10,
+  "day_high": 24080.0,
+  "day_low": 23998.0,
+  "r1_high": 24040.0,
+  "r1_low": 24000.0,
+  "r2_high": 24070.0,
+  "r2_low": 24030.0,
+  "r3_high": 24080.0,
+  "r3_low": 24000.0,
+  "r3_mid": 24040.0,
+  "r3_is_red": true,
+  "r3_is_tall": false,
+  "mid_touched": true,
+  "trades_today": 2,
+  "in_position": false,
+  "day_done": true,
+  "trade1_dir": "LONG",
+  "spot_reversal_level": 24000.0,
+  "active_symbol": "NIFTY24000PE",
+  "active_dir": "SHORT",
+  "active_lots": 6,
+  "entry_price": 250.0,
+  "sl_price": 212.0,
+  "target_price": 326.0,
+  "sl_order_id": "PAPER_SL_1798066975978",
+  "tgt_order_id": "PAPER_TGT_1798066975978",
+  "realized_pnl": 19760.0,
+  "logs": [
+    {
+      "time": "04:37:46",
+      "level": "INFO",
+      "msg": "Configured: Mode=PAPER | Armed=True | T1=4L (260 qty) -> T2=6L (390 qty)"
+    },
+    {
+      "time": "04:37:43",
+      "level": "INFO",
+      "msg": "Configured: Mode=LIVE | Armed=True | T1=4L (260 qty) -> T2=6L (390 qty)"
+    },
+    {
+      "time": "04:33:21",
+      "level": "SUCCESS",
+      "msg": "TARGET HIT on Trade 2! +\u20b929,640 | Day Closed."
+    },
+    {
+      "time": "04:32:55",
+      "level": "SUCCESS",
+      "msg": "TRADE 2 (6L / 390 qty): SHORT NIFTY24000PE @ \u20b9250.0 | Adj-Strike SL=\u20b9212.0 (-38.0) | 1:2 Target=\u20b9326.0 (+76.0)"
+    },
+    {
+      "time": "04:32:55",
+      "level": "WARN",
+      "msg": "Spot Reversal Level (24000.0) breached -> Triggering Trade 2 SHORT"
+    },
+    {
+      "time": "04:32:45",
+      "level": "WARN",
+      "msg": "SL HIT on Trade 1. P&L: \u20b9-9,880"
+    },
+    {
+      "time": "04:30:30",
+      "level": "SUCCESS",
+      "msg": "TRADE 1 (4L / 260 qty): LONG NIFTY24050CE @ \u20b9250.0 | Adj-Strike SL=\u20b9212.0 (-38.0) | 1:2 Target=\u20b9326.0 (+76.0)"
+    },
+    {
+      "time": "04:30:29",
+      "level": "INFO",
+      "msg": "50% Midline (24040.0) touched at Spot=24042.0"
+    },
+    {
+      "time": "04:30:29",
+      "level": "SUCCESS",
+      "msg": "Stage 3 (R3) Locked: RED | NORMAL (<=100 pts, Midline 1st) | H=24080.0, Mid=24040.0, L=24000.0"
+    },
+    {
+      "time": "04:30:29",
+      "level": "INFO",
+      "msg": "Stage 2 (R2) Locked: High=24070.0, Low=24030.0"
+    },
+    {
+      "time": "04:30:29",
+      "level": "INFO",
+      "msg": "Stage 1 (R1 09:15) Locked: High=24040.0, Low=24000.0"
+    },
+    {
+      "time": "04:27:34",
+      "level": "INFO",
+      "msg": "Configured: Mode=PAPER | Armed=True | T1=4L (260 qty) -> T2=6L (390 qty)"
+    },
+    {
+      "time": "04:27:30",
+      "level": "SUCCESS",
+      "msg": "Kotak Neo Connected (UCC: TEST01) | 1-Sec Active Fetcher + WS Started"
+    },
+    {
+      "time": "04:27:00",
+      "level": "INFO",
+      "msg": "Configured: Mode=PAPER | Armed=True | T1=4L (260 qty) -> T2=6L (390 qty)"
+    },
+    {
+      "time": "04:25:55",
+      "level": "INFO",
+      "msg": "Configured: Mode=PAPER | Armed=True | T1=4L (260 qty) -> T2=6L (390 qty)"
+    },
+    {
+      "time": "04:25:52",
+      "level": "SUCCESS",
+      "msg": "Kotak Neo Connected (UCC: TEST01) | 1-Sec Active Fetcher + WS Started"
+    },
+    {
+      "time": "04:25:31",
+      "level": "WARN",
+      "msg": "Recovered state from bot_state_2026-12-24.json (Stage 0, Trades 0)"
+    },
+    {
+      "time": "04:23:36",
+      "level": "INFO",
+      "msg": "Configured: Mode=PAPER | Armed=True | T1=4L (260 qty) -> T2=6L (390 qty)"
+    },
+    {
+      "time": "04:23:33",
+      "level": "SUCCESS",
+      "msg": "Kotak Neo Connected (UCC: TEST01) | 1-Sec Active Fetcher + WS Started"
+    },
+    {
+      "time": "04:21:55",
+      "level": "WARN",
+      "msg": "Recovered state from bot_state_2026-12-24.json (Stage 0, Trades 0)"
+    },
+    {
+      "time": "04:21:10",
+      "level": "INFO",
+      "msg": "Configured: Mode=PAPER | Armed=True | T1=4L (260 qty) -> T2=6L (390 qty)"
+    },
+    {
+      "time": "04:21:07",
+      "level": "SUCCESS",
+      "msg": "Kotak Neo Connected (UCC: TEST01) | 1-Sec Active Fetcher + WS Started"
+    },
+    {
+      "time": "04:20:57",
+      "level": "WARN",
+      "msg": "Recovered state from bot_state_2026-12-24.json (Stage 0, Trades 0)"
+    },
+    {
+      "time": "04:20:13",
+      "level": "INFO",
+      "msg": "Configured: Mode=PAPER | Armed=True | T1=4L (260 qty) -> T2=6L (390 qty)"
+    },
+    {
+      "time": "04:20:06",
+      "level": "SUCCESS",
+      "msg": "Kotak Neo Connected (UCC: TEST01) | 1-Sec Active Fetcher + WS Started"
+    },
+    {
+      "time": "04:18:31",
+      "level": "WARN",
+      "msg": "Recovered state from bot_state_2026-12-24.json (Stage 0, Trades 0)"
+    },
+    {
+      "time": "04:11:10",
+      "level": "INFO",
+      "msg": "Configured: Mode=PAPER | Armed=True | T1=4L (260 qty) -> T2=6L (390 qty)"
+    },
+    {
+      "time": "04:11:05",
+      "level": "SUCCESS",
+      "msg": "Kotak Neo Connected (UCC: TEST01) | 1-Sec Active Fetcher + WS Started"
+    }
+  ]
+}
