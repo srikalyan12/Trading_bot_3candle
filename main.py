@@ -44,6 +44,14 @@ class ConfigRequest(BaseModel):
     mode: str = "PAPER"         # "PAPER" or "LIVE"
     armed: bool = True
 
+class ManualOrderRequest(BaseModel):
+    symbol: str
+    side: str = "BUY"
+    lots: int = 1
+    order_type: str = "MKT"     # "MKT", "L", "SL", or "SL-M"
+    price: float = 0.0
+    trigger_price: float = 0.0
+
 class SimTickRequest(BaseModel):
     timestamp: str
     spot_ltp: float
@@ -256,6 +264,43 @@ class KotakNeoAdapter:
             logger.warning(f"Margin fetch warning: {e}")
         return self.available_margin
 
+    def fetch_positions(self) -> List[Dict[str, Any]]:
+        if not self.client or not self.connected:
+            return []
+        try:
+            res = self.client.positions()
+            rows = res if isinstance(res, list) else (res.get("data", []) if isinstance(res, dict) else [])
+            out = []
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                tsym = str(r.get("trdSym") or r.get("tsym") or r.get("pTrdSymbol") or "").strip()
+                if not tsym:
+                    continue
+                buy_qty = int(float(r.get("flBuyQty") or r.get("cfBuyQty") or 0))
+                sell_qty = int(float(r.get("flSellQty") or r.get("cfSellQty") or 0))
+                net_qty = buy_qty - sell_qty
+                buy_amt = float(r.get("buyAmt") or 0.0)
+                sell_amt = float(r.get("sellAmt") or 0.0)
+                ltp = float(r.get("ltp") or r.get("lp") or 0.0)
+                if ltp <= 0 and tsym in self.option_tokens:
+                    ltp = self.get_ltp(tsym)
+                avg_px = round(buy_amt / buy_qty, 2) if buy_qty > 0 else 0.0
+                mtm = round((sell_amt - buy_amt) + (net_qty * ltp), 2)
+                out.append({
+                    "symbol": tsym,
+                    "side": "LONG" if net_qty > 0 else ("SHORT" if net_qty < 0 else "CLOSED"),
+                    "net_qty": net_qty,
+                    "avg_price": avg_px,
+                    "ltp": ltp,
+                    "pnl": mtm,
+                    "status": "OPEN" if net_qty != 0 else "CLOSED"
+                })
+            return out
+        except Exception as e:
+            logger.warning(f"Positions fetch warning: {e}")
+            return []
+
     def fetch_spot_now(self) -> float:
         if self.client and self.connected:
             q = self.client.quotes(
@@ -318,6 +363,21 @@ class KotakNeoAdapter:
             quantity=str(qty), validity="DAY", trading_symbol=symbol, transaction_type="S"
         )
         return str(res.get("nOrdNo", ""))
+
+    def check_order_completed(self, order_id: Optional[str]) -> bool:
+        if not order_id or not self.client or not self.connected:
+            return False
+        try:
+            rep = self.client.order_report()
+            rows = rep if isinstance(rep, list) else (rep.get("data", []) if isinstance(rep, dict) else [])
+            for r in rows:
+                if isinstance(r, dict) and str(r.get("nOrdNo", "")) == str(order_id):
+                    st = str(r.get("ordSt", "")).strip().lower()
+                    if st in ("complete", "traded", "filled"):
+                        return True
+        except Exception as e:
+            logger.debug(f"Order report poll skip: {e}")
+        return False
 
     def cancel_order(self, order_id: Optional[str], mode: str):
         if not order_id or mode == "PAPER" or not self.client:
@@ -393,6 +453,8 @@ class NiftyCascadingBotEngine:
         self.sl_order_id: Optional[str] = None
         self.tgt_order_id: Optional[str] = None
         self.realized_pnl: float = 0.0
+        self.unrealized_pnl: float = 0.0
+        self.positions_book: List[Dict[str, Any]] = []
         self.logs: List[Dict[str, str]] = []
 
     def add_log(self, msg: str, level: str = "INFO"):
@@ -441,17 +503,38 @@ class NiftyCascadingBotEngine:
                 self.save_state()
 
     def _check_paper_option_sl_target(self):
-        if self.mode != "PAPER" or not self.in_position or not self.active_symbol:
+        if not self.in_position or not self.active_symbol:
             return
         if not self.broker.client or not self.broker.connected:
             return
+
+        # In LIVE mode, first check if our broker-side SL order already filled on NSE
+        if self.mode == "LIVE" and self.sl_order_id:
+            if self.broker.check_order_completed(self.sl_order_id):
+                self.add_log(f"[LIVE BROKER SL FILLED] Order {self.sl_order_id} completed on NSE!", "WARN")
+                self.on_option_exit_event("SL_HIT")
+                return
+
         opt_ltp = self.broker.get_ltp(self.active_symbol, is_next_strike=False)
-        if opt_ltp <= self.sl_price:
+        qty = self.active_lots * self.lot_size
+        self.unrealized_pnl = round((opt_ltp - self.entry_price) * qty, 2)
+        for r in self.positions_book:
+            if r["symbol"] == self.active_symbol and r["net_qty"] != 0:
+                r["ltp"] = opt_ltp
+                r["pnl"] = self.unrealized_pnl
+
+        # 1:2 Target hit via 1-sec option LTP -> cancel SL order & market-sell immediately (zero extra SPAN margin!)
+        if opt_ltp >= self.target_price:
+            if self.mode == "LIVE":
+                self.broker.cancel_order(self.sl_order_id, self.mode)
+                self.broker.place_market_sell(self.active_symbol, qty, self.mode)
+                self.add_log(f"[LIVE 1:2 TARGET] {self.active_symbol} LTP ₹{opt_ltp} >= ₹{self.target_price} -> Cancelled SL & Exited MKT!", "SUCCESS")
+            else:
+                self.add_log(f"[PAPER AUTO-TARGET] {self.active_symbol} LTP ₹{opt_ltp} >= Target ₹{self.target_price}", "SUCCESS")
+            self.on_option_exit_event("TARGET_HIT")
+        elif self.mode == "PAPER" and opt_ltp <= self.sl_price:
             self.add_log(f"[PAPER AUTO-SL] {self.active_symbol} LTP ₹{opt_ltp} <= SL ₹{self.sl_price}", "WARN")
             self.on_option_exit_event("SL_HIT")
-        elif opt_ltp >= self.target_price:
-            self.add_log(f"[PAPER AUTO-TARGET] {self.active_symbol} LTP ₹{opt_ltp} >= Target ₹{self.target_price}", "SUCCESS")
-            self.on_option_exit_event("TARGET_HIT")
 
     def handle_live_tick(self, dt: datetime.datetime, ltp: float, source: str = "WS"):
         if source != "SIM":
@@ -578,7 +661,7 @@ class NiftyCascadingBotEngine:
 
         self.broker.place_market_buy(entry_sym, qty, self.mode)
         self.sl_order_id = self.broker.place_sl_sell(entry_sym, qty, sl_price, self.mode)
-        self.tgt_order_id = self.broker.place_limit_sell(entry_sym, qty, tgt_price, self.mode)
+        self.tgt_order_id = None  # Monitored via 1-sec option LTP to avoid double-sell SPAN margin shortfall
 
         self.in_position = True
         self.trades_today = trade_num
@@ -592,6 +675,16 @@ class NiftyCascadingBotEngine:
         if trade_num == 1:
             self.trade1_dir = direction
             self.spot_reversal_level = reversal_spot
+
+        self.positions_book.append({
+            "symbol": entry_sym,
+            "side": direction,
+            "net_qty": qty,
+            "avg_price": p_entry,
+            "ltp": p_entry,
+            "pnl": 0.0,
+            "status": "OPEN"
+        })
 
         self.add_log(
             f"TRADE {trade_num} ({lots}L / {qty} qty): {direction} {entry_sym} @ ₹{p_entry} | "
@@ -609,6 +702,13 @@ class NiftyCascadingBotEngine:
                 pnl = (self.target_price - self.entry_price) * qty
                 self.realized_pnl += pnl
                 self.in_position = False
+                self.unrealized_pnl = 0.0
+                for r in self.positions_book:
+                    if r["symbol"] == self.active_symbol and r["status"] == "OPEN":
+                        r["net_qty"] = 0
+                        r["ltp"] = self.target_price
+                        r["pnl"] = round(pnl, 2)
+                        r["status"] = "TARGET_HIT"
                 self.day_done = True
                 self.add_log(f"TARGET HIT on Trade {self.trades_today}! +₹{pnl:,.0f} | Day Closed.", "SUCCESS")
             elif event_type == "SL_HIT":
@@ -616,6 +716,13 @@ class NiftyCascadingBotEngine:
                 pnl = (self.sl_price - self.entry_price) * qty
                 self.realized_pnl += pnl
                 self.in_position = False
+                self.unrealized_pnl = 0.0
+                for r in self.positions_book:
+                    if r["symbol"] == self.active_symbol and r["status"] == "OPEN":
+                        r["net_qty"] = 0
+                        r["ltp"] = self.sl_price
+                        r["pnl"] = round(pnl, 2)
+                        r["status"] = "SL_HIT"
                 self.add_log(f"SL HIT on Trade {self.trades_today}. P&L: ₹{pnl:,.0f}", "WARN")
                 if self.trades_today == 1 and not self.day_done:
                     rev_dir = "SHORT" if self.trade1_dir == "LONG" else "LONG"
@@ -687,6 +794,8 @@ class NiftyCascadingBotEngine:
                 "entry": self.entry_price, "sl": self.sl_price, "target": self.target_price
             } if self.in_position else None,
             "realized_pnl": self.realized_pnl,
+            "unrealized_pnl": self.unrealized_pnl if self.in_position else 0.0,
+            "positions_book": self.positions_book,
             "logs": self.logs
         }
 
@@ -732,6 +841,165 @@ def api_kill_switch():
 @app.post("/api/manual-mode")
 def api_manual_mode():
     bot_engine.switch_to_manual()
+    return bot_engine.snapshot()
+
+@app.get("/api/option-chain")
+def api_option_chain():
+    spot = bot_engine.spot_ltp or 25300.0
+    atm = int(round(spot / 50.0) * 50)
+    strikes = list(range(atm - 350, atm + 400, 50))
+    rows = []
+
+    ltp_map = {}
+    if broker_adapter.client and broker_adapter.connected and broker_adapter.option_tokens:
+        tokens = []
+        sym_by_token = {}
+        for k in strikes:
+            for opt_t in ("CE", "PE"):
+                sym = broker_adapter.get_option_symbol(k, opt_t)
+                tok = broker_adapter.option_tokens.get(sym)
+                if tok:
+                    tokens.append({"instrument_token": tok, "exchange_segment": "nse_fo"})
+                    sym_by_token[str(tok)] = sym
+        if tokens:
+            try:
+                q = broker_adapter.client.quotes(instrument_tokens=tokens, quote_type="ltp")
+                items = q if isinstance(q, list) else q.get("message", [])
+                for it in items:
+                    if isinstance(it, dict) and "ltp" in it:
+                        tk = str(it.get("exchange_token") or it.get("instrument_token") or it.get("tk") or "")
+                        if tk in sym_by_token:
+                            ltp_map[sym_by_token[tk]] = float(it["ltp"])
+            except Exception as e:
+                logger.debug(f"Batch option chain quote skip: {e}")
+
+    for k in strikes:
+        ce_sym = broker_adapter.get_option_symbol(k, "CE")
+        pe_sym = broker_adapter.get_option_symbol(k, "PE")
+        ce_ltp = ltp_map.get(ce_sym)
+        pe_ltp = ltp_map.get(pe_sym)
+        if ce_ltp is None and (not broker_adapter.client or not broker_adapter.connected):
+            ce_ltp = round(max(15.0, (spot - k) + 120.0), 2)
+        if pe_ltp is None and (not broker_adapter.client or not broker_adapter.connected):
+            pe_ltp = round(max(15.0, (k - spot) + 120.0), 2)
+        rows.append({
+            "strike": k,
+            "is_atm": (k == atm),
+            "ce": {"symbol": ce_sym, "ltp": ce_ltp},
+            "pe": {"symbol": pe_sym, "ltp": pe_ltp},
+        })
+
+    return {
+        "spot": spot,
+        "atm": atm,
+        "expiry": broker_adapter.weekly_expiry_prefix or "WEEKLY",
+        "chain": rows
+    }
+
+@app.get("/api/options/search")
+def api_search_options(q: str = ""):
+    query = q.strip().upper()
+    if not broker_adapter.option_tokens:
+        atm = int(round((bot_engine.spot_ltp or 25300) / 50.0) * 50)
+        syms = [f"NIFTY{k}{t}" for k in range(atm - 250, atm + 300, 50) for t in ("CE", "PE")]
+    else:
+        syms = sorted(broker_adapter.option_tokens.keys())
+    if query:
+        matched = [s for s in syms if query in s][:20]
+    else:
+        atm = int(round((bot_engine.spot_ltp or 25300) / 50.0) * 50)
+        near = [str(k) for k in range(atm - 150, atm + 200, 50)]
+        matched = [s for s in syms if any(k in s for k in near)][:16] or syms[:16]
+    return {"symbols": matched}
+
+@app.get("/api/options/ltp")
+def api_option_ltp(symbol: str):
+    sym = symbol.strip().upper()
+    return {"symbol": sym, "ltp": broker_adapter.get_ltp(sym, is_next_strike=False)}
+
+@app.post("/api/manual-order")
+def api_manual_order(req: ManualOrderRequest):
+    sym = req.symbol.strip().upper()
+    side = req.side.strip().upper()
+    otype = req.order_type.strip().upper()
+    qty = max(1, int(req.lots)) * bot_engine.lot_size
+    mode = bot_engine.mode
+    if not sym:
+        raise HTTPException(status_code=400, detail="Option symbol is required.")
+    if otype in ("L", "SL") and req.price <= 0:
+        raise HTTPException(status_code=400, detail="Limit price must be > 0 for LIMIT / SL-Limit orders.")
+    if otype in ("SL", "SL-M") and req.trigger_price <= 0:
+        raise HTTPException(status_code=400, detail="Trigger price must be > 0 for SL-Limit / SL-Market orders.")
+
+    ltp = broker_adapter.get_ltp(sym)
+    fill_px = round(req.price, 1) if otype in ("L", "SL") else ltp
+    trig_px = round(req.trigger_price, 1) if otype in ("SL", "SL-M") else 0.0
+
+    if mode == "PAPER" or not broker_adapter.client:
+        oid = f"PAPER_MAN_{otype}_{side}_{int(time.time()*1000)}"
+        if otype in ("SL", "SL-M"):
+            bot_engine.add_log(
+                f"[PAPER {otype} {side}] {sym} | {req.lots}L ({qty} qty) | Trig=₹{trig_px}"
+                + (f" Lim=₹{fill_px}" if otype == "SL" else " (SL-Market)") + f" -> {oid}",
+                "WARN"
+            )
+        else:
+            delta_qty = qty if side == "BUY" else -qty
+            existing = next((r for r in bot_engine.positions_book if r["symbol"] == sym and r.get("status") == "OPEN"), None)
+            if existing:
+                new_qty = existing["net_qty"] + delta_qty
+                if new_qty == 0:
+                    pnl_closed = round((fill_px - existing["avg_price"]) * existing["net_qty"], 2)
+                    bot_engine.realized_pnl += pnl_closed
+                    existing["net_qty"] = 0
+                    existing["ltp"] = fill_px
+                    existing["pnl"] = pnl_closed
+                    existing["status"] = "CLOSED"
+                else:
+                    existing["net_qty"] = new_qty
+                    existing["avg_price"] = fill_px
+                    existing["ltp"] = ltp
+            else:
+                bot_engine.positions_book.append({
+                    "symbol": sym, "side": "LONG" if delta_qty > 0 else "SHORT",
+                    "net_qty": delta_qty, "avg_price": fill_px, "ltp": ltp, "pnl": 0.0, "status": "OPEN"
+                })
+            bot_engine.add_log(f"[PAPER MANUAL {side}] {sym} | {req.lots}L ({qty} qty) @ ₹{fill_px} -> {oid}", "SUCCESS")
+    else:
+        tx = "B" if side == "BUY" else "S"
+        px = str(round(req.price, 1)) if otype in ("L", "SL") else "0"
+        trig = str(round(req.trigger_price, 1)) if otype in ("SL", "SL-M") else "0"
+        res = broker_adapter.client.place_order(
+            exchange_segment="nse_fo", product="MIS", price=px, order_type=otype,
+            quantity=str(qty), validity="DAY", trading_symbol=sym, transaction_type=tx,
+            trigger_price=trig
+        )
+        bot_engine.add_log(
+            f"[LIVE {otype} {side}] {sym} | {req.lots}L ({qty} qty)"
+            + (f" Trig=₹{trig}" if otype in ("SL", "SL-M") else "")
+            + (f" Px=₹{px}" if otype in ("L", "SL") else "")
+            + f" -> Kotak Resp: {res}",
+            "SUCCESS"
+        )
+        bot_engine.positions_book = broker_adapter.fetch_positions()
+
+    bot_engine.save_state()
+    return bot_engine.snapshot()
+
+@app.post("/api/positions/refresh")
+def api_refresh_positions():
+    if bot_engine.mode == "LIVE" and broker_adapter.client and broker_adapter.connected:
+        live_rows = broker_adapter.fetch_positions()
+        bot_engine.positions_book = live_rows
+        bot_engine.unrealized_pnl = round(sum(r["pnl"] for r in live_rows if r["net_qty"] != 0), 2)
+    else:
+        for r in bot_engine.positions_book:
+            if r["net_qty"] != 0:
+                ltp = broker_adapter.get_ltp(r["symbol"])
+                r["ltp"] = ltp
+                r["pnl"] = round((ltp - r["avg_price"]) * r["net_qty"], 2)
+        bot_engine.unrealized_pnl = round(sum(r["pnl"] for r in bot_engine.positions_book if r["net_qty"] != 0), 2)
+    bot_engine.save_state()
     return bot_engine.snapshot()
 
 @app.post("/api/reset-day")
