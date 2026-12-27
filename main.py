@@ -1,11 +1,12 @@
 import os
 import json
 import time
+import math
 import asyncio
 import datetime
 import threading
 import logging
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -40,8 +41,9 @@ class LoginRequest(BaseModel):
     proxy_url: Optional[str] = ""
 
 class ConfigRequest(BaseModel):
-    base_lots: int = 4          # 1, 2, or 4 (Trade 2 scales to int(base_lots * 1.5))
-    mode: str = "PAPER"         # "PAPER" or "LIVE"
+    t1_risk: float = 8500.0
+    t2_risk: float = 11500.0
+    mode: str = "PAPER"
     armed: bool = True
 
 class ManualOrderRequest(BaseModel):
@@ -105,6 +107,7 @@ class KotakNeoAdapter:
         self.poller_running = False
         self.ucc = ""
         self.weekly_expiry_prefix = ""
+        self.weekly_expiry_date = ""
         self.available_margin: Optional[float] = None
         self.option_tokens: Dict[str, str] = {}
         self.on_spot_tick_cb = None
@@ -127,6 +130,7 @@ class KotakNeoAdapter:
             self.connected = True
             self.ucc = req.ucc
             self.weekly_expiry_prefix = "NIFTY_SIM"
+            self.weekly_expiry_date = "SIM WEEKLY"
             self.available_margin = 500000.0
             return {
                 "status": "connected_paper_only",
@@ -155,6 +159,20 @@ class KotakNeoAdapter:
             raise HTTPException(status_code=401, detail=f"Kotak Neo Login Failed: {str(e)}")
 
 
+    def logout(self):
+        self.connected = False
+        self.ws_running = False
+        try:
+            if self.client and hasattr(self.client, "logout"):
+                self.client.logout()
+        except Exception as e:
+            logger.debug(f"Kotak SDK logout note: {e}")
+        self.client = None
+        self.ucc = ""
+        self.weekly_expiry_prefix = ""
+        self.available_margin = None
+        self.option_tokens = {}
+
     def _load_nifty_option_chain(self):
         if not self.client:
             return
@@ -174,6 +192,12 @@ class KotakNeoAdapter:
                 psym = str(row["pSymbol"]).strip()
                 self.option_tokens[tsym] = psym
             self.weekly_expiry_prefix = str(active_chain["pTrdSymbol"].iloc[0])[:11]
+            try:
+                exp_val = float(nearest_exp)
+                exp_ts = exp_val if exp_val > 1e9 else exp_val + 315532800
+                self.weekly_expiry_date = datetime.datetime.fromtimestamp(exp_ts).strftime("%d %b %Y").upper()
+            except Exception:
+                self.weekly_expiry_date = self.weekly_expiry_prefix
             logger.info(f"Loaded {len(self.option_tokens)} Nifty option contracts for nearest expiry.")
         except Exception as e:
             logger.warning(f"Scrip master load warning: {e}")
@@ -247,6 +271,49 @@ class KotakNeoAdapter:
 
             threading.Thread(target=active_1sec_fetcher, daemon=True).start()
             logger.info("Started Dual-Feed Engine: Live WebSocket + Guaranteed 1-Second Active Fetcher.")
+
+    def select_strike_by_premium(self, spot_ltp: float, opt_type: str, min_prem: float = 240.0, max_prem: float = 320.0) -> Tuple[int, float, float]:
+        atm = int(round(spot_ltp / 50.0) * 50)
+        strikes = list(range(atm - 400, atm + 450, 50))
+        ltp_map: Dict[int, float] = {}
+
+        if self.client and self.connected and self.option_tokens:
+            tokens = []
+            strike_by_tok: Dict[str, int] = {}
+            for k in strikes:
+                sym = self.get_option_symbol(k, opt_type)
+                tok = self.option_tokens.get(sym)
+                if tok:
+                    tokens.append({"instrument_token": tok, "exchange_segment": "nse_fo"})
+                    strike_by_tok[str(tok)] = k
+            if tokens:
+                try:
+                    q = self.client.quotes(instrument_tokens=tokens, quote_type="ltp")
+                    items = q if isinstance(q, list) else q.get("message", [])
+                    for it in items:
+                        if isinstance(it, dict) and "ltp" in it:
+                            tk = str(it.get("exchange_token") or it.get("instrument_token") or it.get("tk") or "")
+                            if tk in strike_by_tok and float(it["ltp"]) > 0:
+                                ltp_map[strike_by_tok[tk]] = float(it["ltp"])
+                except Exception as e:
+                    logger.warning(f"Premium strike scan fallback: {e}")
+
+        if not ltp_map:
+            entry_sym = self.get_option_symbol(atm, opt_type)
+            next_k = atm + 50 if opt_type == "CE" else atm - 50
+            next_sym = self.get_option_symbol(next_k, opt_type)
+            return atm, self.get_ltp(entry_sym, False), self.get_ltp(next_sym, True)
+
+        in_band = [k for k, px in ltp_map.items() if min_prem <= px <= max_prem]
+        chosen_k = min(in_band, key=lambda k: ltp_map[k]) if in_band else min(ltp_map.keys(), key=lambda k: abs(ltp_map[k] - min_prem))
+        p_entry = ltp_map[chosen_k]
+
+        next_k = chosen_k + 50 if opt_type == "CE" else chosen_k - 50
+        p_next = ltp_map.get(next_k)
+        if p_next is None or p_next <= 0:
+            p_next = self.get_ltp(self.get_option_symbol(next_k, opt_type), is_next_strike=True)
+
+        return chosen_k, p_entry, p_next
 
     def fetch_margin(self) -> Optional[float]:
         if not self.client or not self.connected:
@@ -406,6 +473,8 @@ class NiftyCascadingBotEngine:
         self.lock = threading.Lock()
         self.candle_builder = FiveMinCandleBuilder(self.on_5min_candle_close)
         self.lot_size = 65
+        self.t1_risk: float = 8500.0
+        self.t2_risk: float = 11500.0
         self.base_lots = 4
         self.rev_lots = 6
         self.mode = "PAPER"
@@ -454,7 +523,9 @@ class NiftyCascadingBotEngine:
         self.tgt_order_id: Optional[str] = None
         self.realized_pnl: float = 0.0
         self.unrealized_pnl: float = 0.0
+        self.fixed_sl_pts: Optional[float] = None
         self.positions_book: List[Dict[str, Any]] = []
+        self.paper_positions_book: List[Dict[str, Any]] = []
         self.logs: List[Dict[str, str]] = []
 
     def add_log(self, msg: str, level: str = "INFO"):
@@ -479,15 +550,15 @@ class NiftyCascadingBotEngine:
             except Exception as e:
                 logger.error(f"State load failed: {e}")
 
-    def configure(self, base_lots: int, mode: str, armed: bool):
+    def configure(self, t1_risk: float, t2_risk: float, mode: str, armed: bool):
         with self.lock:
-            self.base_lots = base_lots
-            self.rev_lots = int(round(base_lots * 1.5))
+            self.t1_risk = max(500.0, float(t1_risk))
+            self.t2_risk = max(500.0, float(t2_risk))
             self.mode = mode.upper()
             self.armed = armed
             self.add_log(
                 f"Configured: Mode={self.mode} | Armed={self.armed} | "
-                f"T1={self.base_lots}L ({self.base_lots*65} qty) -> T2={self.rev_lots}L ({self.rev_lots*65} qty)"
+                f"T1 Risk=₹{self.t1_risk:,.0f} | T2 Risk=₹{self.t2_risk:,.0f} (Round UP | Starts 09:30 IST)"
             )
             self.save_state()
 
@@ -518,7 +589,7 @@ class NiftyCascadingBotEngine:
         opt_ltp = self.broker.get_ltp(self.active_symbol, is_next_strike=False)
         qty = self.active_lots * self.lot_size
         self.unrealized_pnl = round((opt_ltp - self.entry_price) * qty, 2)
-        for r in self.positions_book:
+        for r in self.paper_positions_book:
             if r["symbol"] == self.active_symbol and r["net_qty"] != 0:
                 r["ltp"] = opt_ltp
                 r["pnl"] = self.unrealized_pnl
@@ -527,6 +598,10 @@ class NiftyCascadingBotEngine:
         if opt_ltp >= self.target_price:
             if self.mode == "LIVE":
                 self.broker.cancel_order(self.sl_order_id, self.mode)
+                if self.broker.check_order_completed(self.sl_order_id):
+                    self.add_log(f"[RACE GUARD] SL Order {self.sl_order_id} already filled during target exit -> Skipped duplicate MKT sell!", "WARN")
+                    self.on_option_exit_event("SL_HIT")
+                    return
                 self.broker.place_market_sell(self.active_symbol, qty, self.mode)
                 self.add_log(f"[LIVE 1:2 TARGET] {self.active_symbol} LTP ₹{opt_ltp} >= ₹{self.target_price} -> Cancelled SL & Exited MKT!", "SUCCESS")
             else:
@@ -603,10 +678,34 @@ class NiftyCascadingBotEngine:
                 self.save_state()
                 return
 
+            if now.time() >= datetime.time(9, 25) and self.fixed_sl_pts is None:
+                _, ce_e, ce_n = self.broker.select_strike_by_premium(ltp, "CE", 240.0, 320.0)
+                self.fixed_sl_pts = max(round(ce_e - ce_n, 1), 5.0)
+                t1_l = max(1, int(math.ceil(self.t1_risk / (self.fixed_sl_pts * self.lot_size))))
+                t2_l = max(1, int(math.ceil(self.t2_risk / (self.fixed_sl_pts * self.lot_size))))
+                t1_loss = round(t1_l * self.lot_size * self.fixed_sl_pts, 0)
+                t1_prof = round(t1_loss * 2.0, 0)
+                t2_loss = round(t2_l * self.lot_size * self.fixed_sl_pts, 0)
+                t2_prof = round(t2_loss * 2.0, 0)
+                self.add_log(
+                    f"09:25 Daily SL Locked (1-Side CE): {self.fixed_sl_pts} pts | "
+                    f"T1: {t1_l}L (-₹{t1_loss:,.0f} SL / +₹{t1_prof:,.0f} Tgt) | "
+                    f"T2: {t2_l}L (-₹{t2_loss:,.0f} SL / +₹{t2_prof:,.0f} Tgt)",
+                    "SUCCESS"
+                )
+                self.save_state()
+
             if self.stage < 3:
                 return
 
             if self.trades_today == 0 and not self.in_position:
+                if now.time() < datetime.time(9, 30):
+                    if not self.r3_is_tall and not self.mid_touched:
+                        if (self.r3_is_red and ltp >= self.r3_mid) or (not self.r3_is_red and ltp <= self.r3_mid):
+                            self.mid_touched = True
+                            self.add_log(f"50% Midline ({self.r3_mid}) touched at Spot={ltp} (waiting for 09:30 IST window)")
+                            self.save_state()
+                    return
                 if self.r3_is_tall:
                     if self.r3_is_red:
                         long_trig = self.r3_low + 50.0
@@ -644,18 +743,17 @@ class NiftyCascadingBotEngine:
         lots = self.base_lots if trade_num == 1 else self.rev_lots
         qty = lots * self.lot_size
 
-        atm_strike = int(round(spot_ltp / 50.0) * 50)
-        if direction == "LONG":
-            entry_sym = self.broker.get_option_symbol(atm_strike, "CE")
-            next_sym = self.broker.get_option_symbol(atm_strike + 50, "CE")
-        else:
-            entry_sym = self.broker.get_option_symbol(atm_strike, "PE")
-            next_sym = self.broker.get_option_symbol(atm_strike - 50, "PE")
+        opt_type = "CE" if direction == "LONG" else "PE"
+        chosen_strike, p_entry, p_next = self.broker.select_strike_by_premium(spot_ltp, opt_type, 240.0, 320.0)
+        entry_sym = self.broker.get_option_symbol(chosen_strike, opt_type)
 
-        p_entry = self.broker.get_ltp(entry_sym, is_next_strike=False)
-        p_next = self.broker.get_ltp(next_sym, is_next_strike=True)
-
-        risk_pts = max(round(p_entry - p_next, 1), 5.0)
+        if self.fixed_sl_pts is None:
+            self.fixed_sl_pts = max(round(p_entry - p_next, 1), 5.0)
+        risk_pts = self.fixed_sl_pts
+        risk_budget = self.t1_risk if trade_num == 1 else self.t2_risk
+        risk_per_lot = risk_pts * self.lot_size
+        lots = max(1, int(math.ceil(risk_budget / risk_per_lot)))
+        qty = lots * self.lot_size
         sl_price = round(p_entry - risk_pts, 1)
         tgt_price = round(p_entry + (2.0 * risk_pts), 1)
 
@@ -676,7 +774,7 @@ class NiftyCascadingBotEngine:
             self.trade1_dir = direction
             self.spot_reversal_level = reversal_spot
 
-        self.positions_book.append({
+        self.paper_positions_book.append({
             "symbol": entry_sym,
             "side": direction,
             "net_qty": qty,
@@ -703,7 +801,7 @@ class NiftyCascadingBotEngine:
                 self.realized_pnl += pnl
                 self.in_position = False
                 self.unrealized_pnl = 0.0
-                for r in self.positions_book:
+                for r in self.paper_positions_book:
                     if r["symbol"] == self.active_symbol and r["status"] == "OPEN":
                         r["net_qty"] = 0
                         r["ltp"] = self.target_price
@@ -717,7 +815,7 @@ class NiftyCascadingBotEngine:
                 self.realized_pnl += pnl
                 self.in_position = False
                 self.unrealized_pnl = 0.0
-                for r in self.positions_book:
+                for r in self.paper_positions_book:
                     if r["symbol"] == self.active_symbol and r["status"] == "OPEN":
                         r["net_qty"] = 0
                         r["ltp"] = self.sl_price
@@ -727,7 +825,8 @@ class NiftyCascadingBotEngine:
                 if self.trades_today == 1 and not self.day_done:
                     rev_dir = "SHORT" if self.trade1_dir == "LONG" else "LONG"
                     cur_spot = self.spot_ltp if self.spot_ltp > 0 else self.broker.fetch_spot_now()
-                    self.add_log(f"Immediate Reversal -> Firing Trade 2 ({self.rev_lots}L) {rev_dir} @ Spot={cur_spot}", "WARN")
+                    t2_calc = max(1, int(math.ceil(self.t2_risk / ((self.fixed_sl_pts or 35.0) * self.lot_size))))
+                    self.add_log(f"Immediate Reversal -> Firing Trade 2 ({t2_calc}L) {rev_dir} @ Spot={cur_spot}", "WARN")
                     self._enter_option(rev_dir, cur_spot, reversal_spot=None)
                 else:
                     self.day_done = True
@@ -767,10 +866,20 @@ class NiftyCascadingBotEngine:
             "ucc": self.broker.ucc,
             "available_margin": self.broker.available_margin,
             "expiry": self.broker.weekly_expiry_prefix,
+            "expiry_date": self.broker.weekly_expiry_date or self.broker.weekly_expiry_prefix,
             "mode": self.mode,
             "armed": self.armed,
             "base_lots": self.base_lots,
             "rev_lots": self.rev_lots,
+            "t1_risk": self.t1_risk,
+            "t2_risk": self.t2_risk,
+            "fixed_sl_pts": self.fixed_sl_pts,
+            "plan_t1_lots": max(1, int(math.ceil(self.t1_risk / (self.fixed_sl_pts * self.lot_size)))) if self.fixed_sl_pts else None,
+            "plan_t2_lots": max(1, int(math.ceil(self.t2_risk / (self.fixed_sl_pts * self.lot_size)))) if self.fixed_sl_pts else None,
+            "plan_t1_loss": round(max(1, int(math.ceil(self.t1_risk / (self.fixed_sl_pts * self.lot_size)))) * self.lot_size * self.fixed_sl_pts, 0) if self.fixed_sl_pts else None,
+            "plan_t1_profit": round(max(1, int(math.ceil(self.t1_risk / (self.fixed_sl_pts * self.lot_size)))) * self.lot_size * self.fixed_sl_pts * 2.0, 0) if self.fixed_sl_pts else None,
+            "plan_t2_loss": round(max(1, int(math.ceil(self.t2_risk / (self.fixed_sl_pts * self.lot_size)))) * self.lot_size * self.fixed_sl_pts, 0) if self.fixed_sl_pts else None,
+            "plan_t2_profit": round(max(1, int(math.ceil(self.t2_risk / (self.fixed_sl_pts * self.lot_size)))) * self.lot_size * self.fixed_sl_pts * 2.0, 0) if self.fixed_sl_pts else None,
             "lot_size": self.lot_size,
             "stage": self.stage,
             "spot_ltp": self.spot_ltp,
@@ -796,6 +905,7 @@ class NiftyCascadingBotEngine:
             "realized_pnl": self.realized_pnl,
             "unrealized_pnl": self.unrealized_pnl if self.in_position else 0.0,
             "positions_book": self.positions_book,
+            "paper_positions_book": self.paper_positions_book,
             "logs": self.logs
         }
 
@@ -815,6 +925,13 @@ def api_login(req: LoginRequest):
     bot_engine.add_log(f"Kotak Neo Connected (UCC: {req.ucc}) | 1-Sec Active Fetcher + WS Started", "SUCCESS")
     return res
 
+@app.post("/api/logout")
+def api_logout():
+    old_ucc = broker_adapter.ucc or "Session"
+    broker_adapter.logout()
+    bot_engine.add_log(f"Kotak Neo Disconnected ({old_ucc}) | 1-Sec Poller Stopped.", "WARN")
+    return bot_engine.snapshot()
+
 @app.post("/api/refresh-margin")
 def api_refresh_margin():
     m = broker_adapter.fetch_margin()
@@ -830,7 +947,7 @@ def api_test_quote():
 
 @app.post("/api/configure")
 def api_configure(req: ConfigRequest):
-    bot_engine.configure(req.base_lots, req.mode, req.armed)
+    bot_engine.configure(req.t1_risk, req.t2_risk, req.mode, req.armed)
     return bot_engine.snapshot()
 
 @app.post("/api/kill-switch")
@@ -893,6 +1010,7 @@ def api_option_chain():
         "spot": spot,
         "atm": atm,
         "expiry": broker_adapter.weekly_expiry_prefix or "WEEKLY",
+        "expiry_date": broker_adapter.weekly_expiry_date or broker_adapter.weekly_expiry_prefix or "WEEKLY",
         "chain": rows
     }
 
@@ -935,7 +1053,7 @@ def api_manual_order(req: ManualOrderRequest):
     fill_px = round(req.price, 1) if otype in ("L", "SL") else ltp
     trig_px = round(req.trigger_price, 1) if otype in ("SL", "SL-M") else 0.0
 
-    if mode == "PAPER" or not broker_adapter.client:
+    if not broker_adapter.client or not broker_adapter.connected:
         oid = f"PAPER_MAN_{otype}_{side}_{int(time.time()*1000)}"
         if otype in ("SL", "SL-M"):
             bot_engine.add_log(
@@ -988,7 +1106,7 @@ def api_manual_order(req: ManualOrderRequest):
 
 @app.post("/api/positions/refresh")
 def api_refresh_positions():
-    if bot_engine.mode == "LIVE" and broker_adapter.client and broker_adapter.connected:
+    if broker_adapter.client and broker_adapter.connected:
         live_rows = broker_adapter.fetch_positions()
         bot_engine.positions_book = live_rows
         bot_engine.unrealized_pnl = round(sum(r["pnl"] for r in live_rows if r["net_qty"] != 0), 2)
