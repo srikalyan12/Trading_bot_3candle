@@ -36,6 +36,7 @@ export default function App() {
     trigger_price: "",
   });
   const [slTicket, setSlTicket] = useState(null);
+  const [modOrder, setModOrder] = useState(null);
   const [manLtp, setManLtp] = useState(null);
 
   useEffect(() => {
@@ -96,7 +97,12 @@ export default function App() {
     }
     if (activeTab === "positions") {
       handleRefreshPositions();
-      const t = setInterval(() => handleRefreshPositions(), 2500);
+      const t = setInterval(async () => {
+        try {
+          const res = await fetch(`${API_BASE}/api/positions/only`, { method: "POST" });
+          if (res.ok) setState(await res.json());
+        } catch (err) {}
+      }, 1000);
       return () => clearInterval(t);
     }
   }, [activeTab]);
@@ -246,6 +252,36 @@ export default function App() {
     }
   };
 
+  const handleModifyOrder = async (e) => {
+    e.preventDefault();
+    if (!modOrder) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/orders/modify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          order_id: modOrder.order_id, order_type: modOrder.order_type,
+          quantity: Number(modOrder.quantity), price: Number(modOrder.price || 0),
+          trigger_price: Number(modOrder.trigger_price || 0),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Modify failed");
+      setState(data);
+      setModOrder(null);
+    } catch (err) { setError(err.message); }
+  };
+
+  const handleCancelOrder = async (orderId) => {
+    if (!window.confirm(`Cancel open Kotak order #${orderId}?`)) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/orders/cancel/${encodeURIComponent(orderId)}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Cancel failed");
+      setState(data);
+    } catch (err) { setError(err.message); }
+  };
+
   if (!state) {
     return (
       <div style={s.page}>
@@ -259,7 +295,21 @@ export default function App() {
 
   const openPositions = (state.positions_book || []).filter((p) => p.net_qty !== 0);
   const closedPositions = (state.positions_book || []).filter((p) => p.net_qty === 0);
+  const allPositions = [...openPositions, ...closedPositions];
+  const allOrders = state.orders_book || [];
+  const isOrderPending = (o) => {
+    const st = (o.status || "").toUpperCase();
+    return st.includes("PENDING") || st === "OPEN" || st.includes("MODIFIED") || st.includes("AFTER MARKET");
+  };
+  const openOrders = allOrders.filter(isOrderPending);
+  const closedOrders = allOrders.filter((o) => !isOrderPending(o));
   const netDayPnl = state.realized_pnl + (state.unrealized_pnl || 0);
+  const realKotakPnl = (state.positions_book || []).reduce((acc, p) => acc + Number(p.pnl || 0), 0);
+  const botClosedTrades = (state.paper_positions_book || []).filter((p) => p.net_qty === 0);
+  const botRunningMtm = state.active_trade
+    ? Math.round(((state.active_trade.ltp || state.active_trade.entry) - state.active_trade.entry) * state.active_trade.lots * 65)
+    : 0;
+  const botTotalPnl = Number(state.realized_pnl || 0) + botRunningMtm;
 
   return (
     <div style={s.page}>
@@ -267,12 +317,9 @@ export default function App() {
         <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
           <div>
             <div style={s.brand}>NIFTY ALGO TERMINAL</div>
-            <div style={s.subBrand}>EXPIRY: {state.expiry_date || state.expiry || "WEEKLY"} | {state.last_tick_source} ({state.last_tick_time})</div>
+            <div style={s.subBrand}>EXPIRY: {state.expiry_date || state.expiry || "WEEKLY"} | 5-MIN CASCADING ENGINE</div>
           </div>
-          <div style={s.spotPill}>
-            <span style={{ color: "#94a3b8", fontSize: "11px" }}>NIFTY 50</span>
-            <strong style={{ color: "#fff", fontSize: "15px", marginLeft: "6px" }}>{state.spot_ltp ? Number(state.spot_ltp).toFixed(2) : "--"}</strong>
-          </div>
+
         </div>
 
         <nav style={s.navGroup}>
@@ -297,6 +344,20 @@ export default function App() {
           <span style={state.armed && !state.day_done ? s.pillGreen : s.pillMuted}>{state.day_done ? "CLOSED" : state.armed ? "ARMED" : "STANDBY"}</span>
         </div>
       </header>
+
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px", backgroundColor: "#0d131f", border: "1px solid #1f2937", borderRadius: "8px", padding: "8px 16px", marginBottom: "14px", fontVariantNumeric: "tabular-nums" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+          <span style={{ color: "#94a3b8", fontSize: "11.5px", fontWeight: "700", letterSpacing: "0.5px" }}>NIFTY 50 SPOT</span>
+          <strong style={{ color: "#38bdf8", fontSize: "17px", minWidth: "92px", display: "inline-block" }}>
+            {state.spot_ltp ? Number(state.spot_ltp).toFixed(2) : "--"}
+          </strong>
+        </div>
+        <div style={{ fontSize: "12px", color: "#94a3b8" }}>
+          Day High: <strong style={{ color: "#fff" }}>{state.day_high ?? "--"}</strong> &nbsp;|&nbsp;
+          Day Low: <strong style={{ color: "#fff" }}>{state.day_low ?? "--"}</strong> &nbsp;|&nbsp;
+          Feed: <strong style={{ color: "#10b981" }}>{state.last_tick_source}</strong> ({state.last_tick_time})
+        </div>
+      </div>
 
       {error && (
         <div style={s.errorBanner}>
@@ -380,9 +441,9 @@ export default function App() {
                 <button type="button" onClick={handleRefreshMargin} style={s.miniLink}>Refresh</button>
               </div>
               <div style={s.kpiCard}>
-                <div style={s.kpiLabel}>TOTAL NET P&amp;L</div>
-                <div style={{ ...s.kpiVal, color: netDayPnl >= 0 ? "#10b981" : "#ef4444" }}>Rs.{netDayPnl.toLocaleString("en-IN")}</div>
-                <div style={{ fontSize: "11px", color: "#64748b" }}>MTM: Rs.{(state.unrealized_pnl || 0).toLocaleString("en-IN")}</div>
+                <div style={s.kpiLabel}>AUTO BOT TOTAL P&amp;L ({state.mode})</div>
+                <div style={{ ...s.kpiVal, color: botTotalPnl >= 0 ? "#10b981" : "#ef4444" }}>Rs.{botTotalPnl.toLocaleString("en-IN")}</div>
+                <div style={{ fontSize: "11px", color: "#64748b" }}>Booked: Rs.{Number(state.realized_pnl || 0).toLocaleString("en-IN")} | MTM: Rs.{botRunningMtm.toLocaleString("en-IN")}</div>
               </div>
               <div style={s.kpiCard}>
                 <div style={s.kpiLabel}>TRADES / HIGH-LOW</div>
@@ -403,26 +464,61 @@ export default function App() {
                   <div style={s.rangeTag}>R3 {state.stage >= 3 ? (state.r3.is_red ? "(RED)" : "(GREEN)") : "(REF)"}</div>
                   <div style={s.rangeVal}>H: {state.r3.high ?? "--"}</div>
                   <div style={s.rangeVal}>L: {state.r3.low ?? "--"}</div>
-                  {state.stage >= 3 && <div style={{ fontSize: "10.5px", color: "#38bdf8", marginTop: "4px" }}>{state.r3.is_tall ? "Tall >100 pts" : `Mid ${state.r3.mid} (${state.r3.mid_touched ? "Touched" : "Wait"})`}</div>}
+                  {state.stage >= 3 && (
+                    <div style={{ fontSize: "10.5px", marginTop: "6px", display: "flex", flexDirection: "column", gap: "3px" }}>
+                      {!state.r3.is_tall && (
+                        <div style={{ color: state.r3.mid_touched ? "#10b981" : "#94a3b8" }}>
+                          Mid ({state.r3.mid}): <strong>{state.r3.mid_touched ? "Touched" : "Wait"}</strong>
+                        </div>
+                      )}
+                      {state.r3.is_red ? (
+                        <>
+                          <div style={{ color: state.r3.plus50_touched ? "#10b981" : "#94a3b8" }}>
+                            +50 Long ({state.r3.plus50_lvl}): <strong>{state.r3.plus50_touched ? "Touched" : "Wait"}</strong>
+                          </div>
+                          <div style={{ color: state.r3.r3_low_touched ? "#10b981" : "#94a3b8" }}>
+                            R3 Low Short ({state.r3.low}): <strong>{state.r3.r3_low_touched ? "Touched" : "Wait"}</strong>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div style={{ color: state.r3.r3_high_touched ? "#10b981" : "#94a3b8" }}>
+                            R3 High Long ({state.r3.high}): <strong>{state.r3.r3_high_touched ? "Touched" : "Wait"}</strong>
+                          </div>
+                          <div style={{ color: state.r3.minus50_touched ? "#10b981" : "#94a3b8" }}>
+                            -50 Short ({state.r3.minus50_lvl}): <strong>{state.r3.minus50_touched ? "Touched" : "Wait"}</strong>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
 
             <div style={s.card}>
               <div style={s.cardHeader}>
-                <h2 style={s.cardTitle}>Active Automated Trade</h2>
-                <span style={{ fontSize: "11px", color: "#64748b" }}>Strike Band: Rs.240-320</span>
+                <h2 style={s.cardTitle}>Bot Positions ({state.mode})</h2>
+                <span style={{ fontSize: "12px", fontWeight: "700", color: botTotalPnl >= 0 ? "#10b981" : "#ef4444" }}>
+                  Total Bot P&amp;L: Rs.{botTotalPnl.toLocaleString("en-IN")}
+                </span>
               </div>
+
+              <div style={{ fontSize: "11px", fontWeight: "700", color: "#94a3b8", marginBottom: "6px" }}>CURRENT OPEN POSITION</div>
               {state.active_trade ? (
                 <div style={s.activeTradeBox}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
                     <strong style={{ fontSize: "15px", color: "#fff" }}>{state.active_trade.symbol} ({state.active_trade.direction})</strong>
-                    <span style={s.pillGreen}>{state.active_trade.lots} Lots ({state.active_trade.lots * 65} Qty)</span>
+                    <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                      <span style={botRunningMtm >= 0 ? s.pillGreen : s.pillRed}>MTM: Rs.{botRunningMtm.toLocaleString("en-IN")}</span>
+                      <span style={s.pillGreen}>{state.active_trade.lots}L ({state.active_trade.lots * 65} Qty)</span>
+                    </div>
                   </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "8px", fontSize: "13px" }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "8px", fontSize: "13px" }}>
                     <div>Entry: <strong>Rs.{state.active_trade.entry}</strong></div>
+                    <div style={{ color: "#38bdf8" }}>Live LTP: <strong>Rs.{state.active_trade.ltp ?? state.active_trade.entry}</strong></div>
                     <div style={{ color: "#ef4444" }}>SL: <strong>Rs.{state.active_trade.sl}</strong></div>
-                    <div style={{ color: "#10b981" }}>1:2 Target: <strong>Rs.{state.active_trade.target}</strong></div>
+                    <div style={{ color: "#10b981" }}>Target: <strong>Rs.{state.active_trade.target}</strong></div>
                   </div>
                   {state.mode === "PAPER" && (
                     <div style={{ marginTop: "12px", display: "flex", gap: "8px" }}>
@@ -432,7 +528,39 @@ export default function App() {
                   )}
                 </div>
               ) : (
-                <div style={s.emptyBox}>{state.day_done ? "Session Complete - No Active Automated Position." : "No Active Automated Position - Watching 1-Second Nifty Spot Stream."}</div>
+                <div style={s.emptyBox}>{state.day_done ? "Session Complete - No Open Bot Position." : "No Open Bot Position - Watching TradingView Spot Stream."}</div>
+              )}
+
+              <div style={{ fontSize: "11px", fontWeight: "700", color: "#94a3b8", marginTop: "14px", marginBottom: "6px" }}>
+                CLOSED BOT TRADES ({botClosedTrades.length})
+              </div>
+              {botClosedTrades.length > 0 ? (
+                <table style={s.table}>
+                  <thead>
+                    <tr>
+                      <th style={s.th}>Contract</th>
+                      <th style={s.th}>Side</th>
+                      <th style={s.th}>Entry</th>
+                      <th style={s.th}>Exit</th>
+                      <th style={s.th}>Result</th>
+                      <th style={s.th}>P&amp;L</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {botClosedTrades.map((t, i) => (
+                      <tr key={i}>
+                        <td style={s.td}><strong>{t.symbol}</strong></td>
+                        <td style={s.td}>{t.side}</td>
+                        <td style={s.td}>Rs.{t.avg_price}</td>
+                        <td style={s.td}>Rs.{t.ltp}</td>
+                        <td style={s.td}><span style={t.pnl >= 0 ? s.pillGreen : s.pillRed}>{t.status}</span></td>
+                        <td style={{ ...s.td, fontWeight: "700", color: t.pnl >= 0 ? "#10b981" : "#ef4444" }}>Rs.{Number(t.pnl).toLocaleString("en-IN")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <div style={{ fontSize: "12px", color: "#64748b", padding: "6px 0" }}>No closed bot trades yet today.</div>
               )}
             </div>
           </div>
@@ -544,40 +672,66 @@ export default function App() {
                 <span style={state.broker_connected ? s.pillRed : s.pillMuted}>{state.broker_connected ? "REAL KOTAK LIVE ACCOUNT" : "BROKER OFFLINE"}</span>
               </div>
               <div style={{ display: "flex", gap: "12px", alignItems: "center" }}>
-                <span style={{ fontSize: "13px", fontWeight: "700", color: netDayPnl >= 0 ? "#10b981" : "#ef4444" }}>Net P&amp;L: Rs.{netDayPnl.toLocaleString("en-IN")}</span>
+                <span style={{ fontSize: "13px", fontWeight: "700", color: realKotakPnl >= 0 ? "#10b981" : "#ef4444" }}>Real Kotak P&amp;L: Rs.{realKotakPnl.toLocaleString("en-IN")}</span>
                 <button type="button" onClick={handleRefreshPositions} style={s.btnOutline}>Refresh</button>
               </div>
             </div>
 
-            {openPositions.length > 0 ? (
+            {allPositions.length > 0 ? (
               <table style={s.table}>
+                <colgroup>
+                  <col style={{ width: "21%" }} />
+                  <col style={{ width: "11%" }} />
+                  <col style={{ width: "12%" }} />
+                  <col style={{ width: "11%" }} />
+                  <col style={{ width: "11%" }} />
+                  <col style={{ width: "13%" }} />
+                  <col style={{ width: "21%" }} />
+                </colgroup>
                 <thead>
                   <tr>
-                    <th style={s.th}>Contract</th><th style={s.th}>Side</th><th style={s.th}>Qty (Lots)</th>
-                    <th style={s.th}>Avg Entry</th><th style={s.th}>Live LTP</th><th style={s.th}>MTM P&amp;L</th><th style={s.th}>Quick Actions</th>
+                    <th style={s.th}>Contract</th><th style={s.th}>Status / Side</th><th style={s.th}>Qty (Lots)</th>
+                    <th style={s.th}>Avg Entry</th><th style={s.th}>LTP</th><th style={s.th}>P&amp;L</th><th style={s.th}>Quick Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {openPositions.map((pos, idx) => (
-                    <tr key={idx}>
-                      <td style={s.td}><strong>{pos.symbol}</strong></td>
-                      <td style={s.td}>{pos.side || (pos.net_qty > 0 ? "LONG" : "SHORT")}</td>
-                      <td style={{ ...s.td, color: pos.net_qty > 0 ? "#10b981" : "#ef4444" }}>{pos.net_qty} ({Math.abs(pos.net_qty) / 65}L)</td>
-                      <td style={s.td}>Rs.{pos.avg_price}</td>
-                      <td style={s.td}>Rs.{pos.ltp}</td>
-                      <td style={{ ...s.td, fontWeight: "700", color: pos.pnl >= 0 ? "#10b981" : "#ef4444" }}>Rs.{Number(pos.pnl).toLocaleString("en-IN")}</td>
-                      <td style={{ ...s.td, whiteSpace: "nowrap" }}>
-                        <button type="button" onClick={() => handlePlaceManualOrder(null, { symbol: pos.symbol, side: pos.net_qty > 0 ? "BUY" : "SELL", lots: 1, order_type: "MKT", price: 0 })} style={{ ...s.btnSuccess, padding: "4px 8px", fontSize: "11px", marginRight: "5px" }}>+1L</button>
-                        <button type="button" onClick={() => { const trig = Math.max(1, Number((pos.ltp * (pos.net_qty > 0 ? 0.9 : 1.1)).toFixed(1))); const lim = Math.max(0.5, Number((trig + (pos.net_qty > 0 ? -2 : 2)).toFixed(1))); setSlTicket({ symbol: pos.symbol, side: pos.net_qty > 0 ? "SELL" : "BUY", lots: Math.max(1, Math.abs(pos.net_qty) / 65), order_type: "SL", trigger_price: trig, price: lim }); }} style={{ ...s.btnAmber, padding: "4px 8px", fontSize: "11px", marginRight: "5px" }}>SL-L</button>
-                        <button type="button" onClick={() => { const trig = Math.max(1, Number((pos.ltp * (pos.net_qty > 0 ? 0.9 : 1.1)).toFixed(1))); setSlTicket({ symbol: pos.symbol, side: pos.net_qty > 0 ? "SELL" : "BUY", lots: Math.max(1, Math.abs(pos.net_qty) / 65), order_type: "SL-M", trigger_price: trig, price: 0 }); }} style={{ backgroundColor: "#8b5cf6", color: "#fff", border: "none", borderRadius: "6px", padding: "4px 8px", fontSize: "11px", fontWeight: "700", cursor: "pointer", marginRight: "5px" }}>SL-M</button>
-                        <button type="button" onClick={() => handlePlaceManualOrder(null, { symbol: pos.symbol, side: pos.net_qty > 0 ? "SELL" : "BUY", lots: Math.max(1, Math.abs(pos.net_qty) / 65), order_type: "MKT", price: 0 })} style={{ ...s.btnDanger, padding: "4px 8px", fontSize: "11px" }}>Square Off</button>
-                      </td>
-                    </tr>
-                  ))}
+                  {allPositions.map((pos, idx) => {
+                    const isOpen = pos.net_qty !== 0;
+                    return (
+                      <tr key={idx} style={{ opacity: isOpen ? 1 : 0.52, backgroundColor: isOpen ? "transparent" : "rgba(15,23,42,0.45)" }}>
+                        <td style={s.td}><strong>{pos.symbol}</strong></td>
+                        <td style={s.td}>
+                          {isOpen ? (
+                            <span style={pos.net_qty > 0 ? s.pillGreen : s.pillRed}>{pos.side || (pos.net_qty > 0 ? "LONG" : "SHORT")}</span>
+                          ) : (
+                            <span style={s.pillMuted}>CLOSED</span>
+                          )}
+                        </td>
+                        <td style={{ ...s.td, color: isOpen ? (pos.net_qty > 0 ? "#10b981" : "#ef4444") : "#64748b" }}>
+                          {pos.net_qty} ({Math.abs(pos.net_qty) / 65}L)
+                        </td>
+                        <td style={s.td}>Rs.{pos.avg_price}</td>
+                        <td style={s.td}>Rs.{pos.ltp}</td>
+                        <td style={{ ...s.td, fontWeight: "700", color: pos.pnl >= 0 ? "#10b981" : "#ef4444" }}>Rs.{Number(pos.pnl).toLocaleString("en-IN")}</td>
+                        <td style={{ ...s.td, whiteSpace: "nowrap" }}>
+                          {isOpen ? (
+                            <>
+                              <button type="button" onClick={() => handlePlaceManualOrder(null, { symbol: pos.symbol, side: pos.net_qty > 0 ? "BUY" : "SELL", lots: 1, order_type: "MKT", price: 0 })} style={{ ...s.btnSuccess, padding: "4px 8px", fontSize: "11px", marginRight: "5px" }}>+1L</button>
+                              <button type="button" onClick={() => { const trig = Math.max(1, Number((pos.ltp * (pos.net_qty > 0 ? 0.9 : 1.1)).toFixed(1))); const lim = Math.max(0.5, Number((trig + (pos.net_qty > 0 ? -2 : 2)).toFixed(1))); setSlTicket({ symbol: pos.symbol, side: pos.net_qty > 0 ? "SELL" : "BUY", lots: Math.max(1, Math.abs(pos.net_qty) / 65), order_type: "SL", trigger_price: trig, price: lim }); }} style={{ ...s.btnAmber, padding: "4px 8px", fontSize: "11px", marginRight: "5px" }}>SL-L</button>
+                              <button type="button" onClick={() => { const trig = Math.max(1, Number((pos.ltp * (pos.net_qty > 0 ? 0.9 : 1.1)).toFixed(1))); setSlTicket({ symbol: pos.symbol, side: pos.net_qty > 0 ? "SELL" : "BUY", lots: Math.max(1, Math.abs(pos.net_qty) / 65), order_type: "SL-M", trigger_price: trig, price: 0 }); }} style={{ backgroundColor: "#8b5cf6", color: "#fff", border: "none", borderRadius: "6px", padding: "4px 8px", fontSize: "11px", fontWeight: "700", cursor: "pointer", marginRight: "5px" }}>SL-M</button>
+                              <button type="button" onClick={() => handlePlaceManualOrder(null, { symbol: pos.symbol, side: pos.net_qty > 0 ? "SELL" : "BUY", lots: Math.max(1, Math.abs(pos.net_qty) / 65), order_type: "MKT", price: 0 })} style={{ ...s.btnDanger, padding: "4px 8px", fontSize: "11px" }}>Square Off</button>
+                            </>
+                          ) : (
+                            <span style={{ fontSize: "11px", color: "#64748b" }}>Settled</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             ) : (
-              <div style={s.emptyBox}>No open positions in Kotak Neo right now.</div>
+              <div style={s.emptyBox}>No positions in Kotak Neo today.</div>
             )}
 
             {slTicket && (
@@ -591,18 +745,122 @@ export default function App() {
           </div>
 
           <div style={s.card}>
-            <div style={s.cardHeader}><h2 style={s.cardTitle}>Closed Trades ({closedPositions.length})</h2></div>
-            {closedPositions.length > 0 ? (
-              <table style={s.table}>
-                <thead><tr><th style={s.th}>Contract</th><th style={s.th}>Entry</th><th style={s.th}>Exit</th><th style={s.th}>Status</th><th style={s.th}>Booked P&amp;L</th></tr></thead>
-                <tbody>
-                  {closedPositions.map((pos, idx) => (
-                    <tr key={idx}><td style={s.td}>{pos.symbol}</td><td style={s.td}>Rs.{pos.avg_price}</td><td style={s.td}>Rs.{pos.ltp}</td><td style={s.td}><span style={s.pillMuted}>{pos.status}</span></td><td style={{ ...s.td, fontWeight: "700", color: pos.pnl >= 0 ? "#10b981" : "#ef4444" }}>Rs.{Number(pos.pnl).toLocaleString("en-IN")}</td></tr>
-                  ))}
-                </tbody>
-              </table>
+            <div style={s.cardHeader}>
+              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                <h2 style={s.cardTitle}>Open / Pending Orders ({openOrders.length})</h2>
+                <span style={s.pillAmber}>MODIFY TO MKT / LIMIT / SL / SL-M</span>
+              </div>
+              <button type="button" onClick={handleRefreshPositions} style={s.btnOutline}>Sync Orders</button>
+            </div>
+            {openOrders.length > 0 ? (
+              <div style={{ overflowX: "auto" }}>
+                <table style={s.table}>
+                  <thead>
+                    <tr>
+                      <th style={s.th}>Time / ID</th><th style={s.th}>Contract</th><th style={s.th}>Side / Type</th>
+                      <th style={s.th}>Qty</th><th style={s.th}>Trigger / Price</th><th style={s.th}>Status</th><th style={s.th}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {openOrders.map((o) => (
+                      <tr key={o.order_id}>
+                        <td style={s.td}><div style={{ fontWeight: "600", color: "#e2e8f0" }}>{o.time || "--"}</div><div style={{ fontSize: "10.5px", color: "#64748b" }}>#{o.order_id}</div></td>
+                        <td style={s.td}><strong>{o.symbol}</strong></td>
+                        <td style={s.td}><span style={o.side === "BUY" ? s.pillGreen : s.pillRed}>{o.side}</span> <span style={s.pillMuted}>{o.order_type}</span></td>
+                        <td style={s.td}>{o.qty} ({o.qty / 65}L)</td>
+                        <td style={s.td}>{o.trigger_price > 0 ? `Trig: Rs.${o.trigger_price}` : ""}{o.trigger_price > 0 && o.price > 0 ? " | " : ""}{o.price > 0 ? `Px: Rs.${o.price}` : o.trigger_price === 0 ? "MKT" : ""}</td>
+                        <td style={s.td}><span style={s.pillAmber}>{(o.status || "").toUpperCase()}</span></td>
+                        <td style={s.td}>
+                          <div style={{ display: "flex", gap: "6px" }}>
+                            <button type="button" onClick={() => setModOrder({ order_id: o.order_id, symbol: o.symbol, order_type: o.order_type || "SL", quantity: o.qty, trigger_price: o.trigger_price || o.price || 0, price: o.price || o.trigger_price || 0 })} style={{ ...s.btnBlue, padding: "4px 8px", fontSize: "11px" }}>Modify</button>
+                            <button type="button" onClick={() => handleCancelOrder(o.order_id)} style={{ ...s.btnDanger, padding: "4px 8px", fontSize: "11px" }}>Cancel</button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             ) : (
-              <div style={s.emptyBox}>No closed trades yet today.</div>
+              <div style={s.emptyBox}>No open or pending orders in Kotak Neo right now.</div>
+            )}
+
+            {modOrder && (
+              <form onSubmit={handleModifyOrder} style={{ marginTop: "14px", backgroundColor: "rgba(37,99,235,0.12)", border: "1px solid #3b82f6", borderRadius: "8px", padding: "12px", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(135px, 1fr))", gap: "10px", alignItems: "end" }}>
+                <div>
+                  <label style={s.label}>Modify #{modOrder.order_id}</label>
+                  <div style={{ fontSize: "12.5px", fontWeight: "700", color: "#fff" }}>{modOrder.symbol}</div>
+                </div>
+                <div>
+                  <label style={s.label}>Convert Order Type</label>
+                  <select style={s.input} value={modOrder.order_type} onChange={(e) => setModOrder({ ...modOrder, order_type: e.target.value })}>
+                    <option value="SL">SL-LIMIT (SL)</option>
+                    <option value="SL-M">SL-MARKET (SL-M)</option>
+                    <option value="L">LIMIT (L)</option>
+                    <option value="MKT">MARKET (MKT)</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={s.label}>Qty (65/Lot)</label>
+                  <input type="number" step={65} min={65} style={s.input} value={modOrder.quantity} onChange={(e) => setModOrder({ ...modOrder, quantity: e.target.value })} required />
+                </div>
+                {(modOrder.order_type === "SL" || modOrder.order_type === "SL-M") && (
+                  <div>
+                    <label style={s.label}>Trigger Price (Rs)</label>
+                    <input type="number" step="0.05" style={s.input} value={modOrder.trigger_price} onChange={(e) => setModOrder({ ...modOrder, trigger_price: e.target.value })} required />
+                  </div>
+                )}
+                {(modOrder.order_type === "L" || modOrder.order_type === "SL") && (
+                  <div>
+                    <label style={s.label}>Limit Price (Rs)</label>
+                    <input type="number" step="0.05" style={s.input} value={modOrder.price} onChange={(e) => setModOrder({ ...modOrder, price: e.target.value })} required />
+                  </div>
+                )}
+                <div style={{ display: "flex", gap: "8px" }}>
+                  <button type="submit" style={modOrder.order_type === "MKT" ? s.btnDanger : s.btnBlue}>
+                    {modOrder.order_type === "MKT" ? "Execute MKT" : `Update ${modOrder.order_type}`}
+                  </button>
+                  <button type="button" onClick={() => setModOrder(null)} style={s.btnOutline}>Close</button>
+                </div>
+              </form>
+            )}
+          </div>
+
+          <div style={s.card}>
+            <div style={s.cardHeader}>
+              <h2 style={s.cardTitle}>Closed / Executed Orders ({closedOrders.length})</h2>
+              <span style={s.pillMuted}>COMPLETE / REJECTED / CANCELLED</span>
+            </div>
+            {closedOrders.length > 0 ? (
+              <div style={{ overflowX: "auto" }}>
+                <table style={s.table}>
+                  <thead>
+                    <tr>
+                      <th style={s.th}>Time / ID</th><th style={s.th}>Contract</th><th style={s.th}>Side / Type</th>
+                      <th style={s.th}>Qty</th><th style={s.th}>Price</th><th style={s.th}>Status</th><th style={s.th}>Note / Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {closedOrders.map((o) => {
+                      const st = (o.status || "").toUpperCase();
+                      const isDone = st.includes("COMPLETE") || st.includes("TRADED") || st.includes("FILLED");
+                      return (
+                        <tr key={o.order_id}>
+                          <td style={s.td}><div style={{ fontWeight: "600", color: "#e2e8f0" }}>{o.time || "--"}</div><div style={{ fontSize: "10.5px", color: "#64748b" }}>#{o.order_id}</div></td>
+                          <td style={s.td}><strong>{o.symbol}</strong></td>
+                          <td style={s.td}><span style={o.side === "BUY" ? s.pillGreen : s.pillRed}>{o.side}</span> <span style={s.pillMuted}>{o.order_type}</span></td>
+                          <td style={s.td}>{o.qty} ({o.qty / 65}L)</td>
+                          <td style={s.td}>{o.price > 0 ? `Rs.${o.price}` : "MKT"}</td>
+                          <td style={s.td}><span style={isDone ? s.pillGreen : s.pillRed}>{st}</span></td>
+                          <td style={s.td}><span style={{ fontSize: "11.5px", color: o.reason ? "#fca5a5" : "#64748b" }}>{o.reason || (isDone ? "Executed on NSE" : "--")}</span></td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div style={s.emptyBox}>No completed, rejected, or cancelled orders yet today.</div>
             )}
           </div>
         </div>
@@ -657,11 +915,11 @@ export default function App() {
 }
 
 const s = {
-  page: { backgroundColor: "#090d14", color: "#e2e8f0", minHeight: "100vh", padding: "14px 20px", fontFamily: "Inter, system-ui, sans-serif" },
+  page: { backgroundColor: "#090d14", color: "#e2e8f0", minHeight: "100vh", padding: "14px 20px 56px", fontFamily: "Inter, system-ui, sans-serif" },
   topBar: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px", backgroundColor: "#111827", padding: "10px 16px", borderRadius: "10px", border: "1px solid #1f2937", marginBottom: "16px" },
   brand: { fontSize: "15px", fontWeight: "800", letterSpacing: "0.5px", color: "#fff" },
-  subBrand: { fontSize: "11px", color: "#64748b", marginTop: "2px" },
-  spotPill: { backgroundColor: "#090d14", border: "1px solid #1f2937", padding: "6px 12px", borderRadius: "8px", display: "flex", alignItems: "center" },
+  subBrand: { fontSize: "11px", color: "#64748b", marginTop: "2px", fontVariantNumeric: "tabular-nums", minWidth: "235px" },
+  bottomBar: { position: "fixed", bottom: 0, left: 0, right: 0, zIndex: 50, display: "flex", justifyContent: "space-between", alignItems: "center", backgroundColor: "#111827", borderTop: "1px solid #1f2937", padding: "8px 20px" },
   navGroup: { display: "flex", gap: "6px", backgroundColor: "#090d14", padding: "4px", borderRadius: "8px", border: "1px solid #1f2937" },
   navBtn: { backgroundColor: "transparent", color: "#94a3b8", border: "none", padding: "7px 14px", borderRadius: "6px", fontSize: "12.5px", fontWeight: "600", cursor: "pointer", display: "flex", alignItems: "center", gap: "6px" },
   navActive: { backgroundColor: "#1e293b", color: "#38bdf8", border: "none", padding: "7px 14px", borderRadius: "6px", fontSize: "12.5px", fontWeight: "700", cursor: "pointer", display: "flex", alignItems: "center", gap: "6px" },
@@ -692,7 +950,7 @@ const s = {
   rangeVal: { fontSize: "13px", fontWeight: "700", color: "#fff", fontFamily: "monospace" },
   activeTradeBox: { backgroundColor: "rgba(16,185,129,0.08)", border: "1px solid #10b981", borderRadius: "8px", padding: "14px" },
   emptyBox: { backgroundColor: "#090d14", border: "1px dashed #1f2937", borderRadius: "8px", padding: "18px", fontSize: "12.5px", color: "#64748b", textAlign: "center" },
-  table: { width: "100%", borderCollapse: "collapse", fontSize: "12.5px" },
+  table: { width: "100%", borderCollapse: "collapse", fontSize: "12.5px", tableLayout: "fixed", fontVariantNumeric: "tabular-nums" },
   th: { textAlign: "left", padding: "8px", borderBottom: "1px solid #1f2937", color: "#64748b", fontSize: "11px", textTransform: "uppercase" },
   td: { padding: "8px", borderBottom: "1px solid #161f30" },
   bBtn: { backgroundColor: "#2563eb", color: "#fff", border: "none", borderRadius: "4px", padding: "3px 8px", fontSize: "11px", fontWeight: "700", cursor: "pointer", marginRight: "4px" },

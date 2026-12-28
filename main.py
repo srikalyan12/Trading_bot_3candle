@@ -54,6 +54,13 @@ class ManualOrderRequest(BaseModel):
     price: float = 0.0
     trigger_price: float = 0.0
 
+class ModifyOrderRequest(BaseModel):
+    order_id: str
+    order_type: str = "SL"
+    quantity: int
+    price: float = 0.0
+    trigger_price: float = 0.0
+
 class SimTickRequest(BaseModel):
     timestamp: str
     spot_ltp: float
@@ -95,6 +102,52 @@ class FiveMinCandleBuilder:
             self.h = max(self.h, ltp)
             self.l = min(self.l, ltp)
             self.c = ltp
+
+# =====================================================================
+# TRADINGVIEW NSE:NIFTY 1-SEC SCANNER FEED (FREE OFFICIAL NSE:NIFTY SPOT)
+# =====================================================================
+class TradingViewSpotFeed:
+    def __init__(self, on_spot_tick_cb, on_candle_close_cb=None):
+        self.on_spot_tick_cb = on_spot_tick_cb
+        self.on_candle_close_cb = on_candle_close_cb
+        self.running = False
+        self.connected = False
+        self.last_tv_tick_mono = 0.0
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        threading.Thread(target=self._run_loop, daemon=True).start()
+
+    def _run_loop(self):
+        import urllib.request
+        scan_url = "https://" + "scanner." + "tradingview" + ".com/india/scan"
+        payload = json.dumps({"symbols": {"tickers": ["NSE:NIFTY"]}, "columns": ["close"]}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+
+        while self.running:
+            t0 = time.monotonic()
+            try:
+                req = urllib.request.Request(scan_url, data=payload, headers=headers)
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    rows = body.get("data", [])
+                    if rows and rows[0].get("d"):
+                        ltp = float(rows[0]["d"][0])
+                        if ltp > 0:
+                            if not self.connected:
+                                logger.info(f"TradingView NSE:NIFTY Scanner Feed Connected (LTP={ltp})")
+                            self.connected = True
+                            self.last_tv_tick_mono = time.monotonic()
+                            if self.on_spot_tick_cb:
+                                self.on_spot_tick_cb(datetime.datetime.now(), ltp, "TV_NIFTY")
+            except Exception as e:
+                if self.connected:
+                    logger.warning(f"TradingView Scanner skip (using Kotak backup): {e}")
+                self.connected = False
+            elapsed = time.monotonic() - t0
+            time.sleep(max(0.1, 1.0 - elapsed))
 
 # =====================================================================
 # KOTAK NEO ADAPTER (SUB-SECOND WS + GUARANTEED 1-SEC REST HEARTBEAT)
@@ -331,6 +384,39 @@ class KotakNeoAdapter:
             logger.warning(f"Margin fetch warning: {e}")
         return self.available_margin
 
+    def fetch_orders(self) -> List[Dict[str, Any]]:
+        if not self.client or not self.connected:
+            return []
+        try:
+            rep = self.client.order_report()
+            rows = rep if isinstance(rep, list) else (rep.get("data", []) if isinstance(rep, dict) else [])
+            out = []
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                oid = str(r.get("nOrdNo") or r.get("orderId") or "").strip()
+                if not oid:
+                    continue
+                tsym = str(r.get("trdSym") or r.get("tsym") or r.get("pTrdSymbol") or "").strip()
+                tx = str(r.get("trnsTp") or r.get("transaction_type") or "").strip().upper()
+                otype = str(r.get("prcTp") or r.get("ordTp") or r.get("order_type") or "").strip().upper()
+                qty = int(float(r.get("qty") or r.get("fldQty") or 0))
+                prc = float(r.get("prc") or r.get("avgPrc") or 0.0)
+                trg = float(r.get("trgPrc") or 0.0)
+                st = str(r.get("ordSt") or r.get("status") or "").strip().upper()
+                rej = str(r.get("rejRsn") or r.get("text") or "").strip()
+                tm = str(r.get("ordDtTm") or r.get("flDtTm") or "").strip().split(" ")[-1]
+                out.append({
+                    "order_id": oid, "time": tm, "symbol": tsym,
+                    "side": "BUY" if tx.startswith("B") else ("SELL" if tx.startswith("S") else tx),
+                    "order_type": otype, "qty": qty, "price": prc, "trigger_price": trg,
+                    "status": st, "reason": rej,
+                })
+            return out
+        except Exception as e:
+            logger.warning(f"Order report fetch warning: {e}")
+            return []
+
     def fetch_positions(self) -> List[Dict[str, Any]]:
         if not self.client or not self.connected:
             return []
@@ -484,7 +570,9 @@ class NiftyCascadingBotEngine:
         self.reset_day()
         self.load_state()
 
-        self.broker.on_spot_tick_cb = self.handle_live_tick
+        self.tv_feed = TradingViewSpotFeed(self.handle_live_tick, self.on_5min_candle_close)
+        self.tv_feed.start()
+        self.broker.on_spot_tick_cb = self._handle_kotak_spot_backup
         self.broker.on_order_fill_cb = self.handle_live_order_fill
 
     def reset_day(self):
@@ -506,6 +594,10 @@ class NiftyCascadingBotEngine:
         self.r3_is_red: bool = False
         self.r3_is_tall: bool = False
         self.mid_touched: bool = False
+        self.plus50_touched: bool = False
+        self.minus50_touched: bool = False
+        self.r3_high_touched: bool = False
+        self.r3_low_touched: bool = False
 
         self.trades_today: int = 0
         self.in_position: bool = False
@@ -517,6 +609,7 @@ class NiftyCascadingBotEngine:
         self.active_dir: Optional[str] = None
         self.active_lots: int = 0
         self.entry_price: float = 0.0
+        self.active_ltp: float = 0.0
         self.sl_price: float = 0.0
         self.target_price: float = 0.0
         self.sl_order_id: Optional[str] = None
@@ -525,6 +618,7 @@ class NiftyCascadingBotEngine:
         self.unrealized_pnl: float = 0.0
         self.fixed_sl_pts: Optional[float] = None
         self.positions_book: List[Dict[str, Any]] = []
+        self.orders_book: List[Dict[str, Any]] = []
         self.paper_positions_book: List[Dict[str, Any]] = []
         self.logs: List[Dict[str, str]] = []
 
@@ -535,7 +629,7 @@ class NiftyCascadingBotEngine:
         logger.info(msg)
 
     def save_state(self):
-        skip = {"broker", "lock", "state_file", "candle_builder"}
+        skip = {"broker", "lock", "state_file", "candle_builder", "tv_feed"}
         payload = {k: v for k, v in self.__dict__.items() if k not in skip}
         with open(self.state_file, "w") as f:
             json.dump(payload, f, indent=2)
@@ -587,6 +681,7 @@ class NiftyCascadingBotEngine:
                 return
 
         opt_ltp = self.broker.get_ltp(self.active_symbol, is_next_strike=False)
+        self.active_ltp = opt_ltp
         qty = self.active_lots * self.lot_size
         self.unrealized_pnl = round((opt_ltp - self.entry_price) * qty, 2)
         for r in self.paper_positions_book:
@@ -610,6 +705,11 @@ class NiftyCascadingBotEngine:
         elif self.mode == "PAPER" and opt_ltp <= self.sl_price:
             self.add_log(f"[PAPER AUTO-SL] {self.active_symbol} LTP ₹{opt_ltp} <= SL ₹{self.sl_price}", "WARN")
             self.on_option_exit_event("SL_HIT")
+
+    def _handle_kotak_spot_backup(self, dt: datetime.datetime, ltp: float, source: str = "WS"):
+        # Only use Kotak Spot if TradingView NSE:NIFTY has not ticked in the last 3.5 seconds
+        if (time.monotonic() - self.tv_feed.last_tv_tick_mono) > 3.5:
+            self.handle_live_tick(dt, ltp, f"KOTAK_{source}")
 
     def handle_live_tick(self, dt: datetime.datetime, ltp: float, source: str = "WS"):
         if source != "SIM":
@@ -642,13 +742,13 @@ class NiftyCascadingBotEngine:
                 self.add_log(f"Stage 1 (R1 09:15) Locked: High={h}, Low={l}")
 
             elif self.stage == 1:
-                if h > self.r1_high or l < self.r1_low:
+                if c > self.r1_high or c < self.r1_low:
                     self.r2_high, self.r2_low = h, l
                     self.stage = 2
-                    self.add_log(f"Stage 2 (R2) Locked: High={h}, Low={l}")
+                    self.add_log(f"Stage 2 (R2) Locked on Close ({c}): High={h}, Low={l}")
 
             elif self.stage == 2:
-                if h > self.r2_high or l < self.r2_low:
+                if c > self.r2_high or c < self.r2_low:
                     self.r3_high, self.r3_low = h, l
                     self.r3_mid = round((h + l) / 2.0, 2)
                     self.r3_is_red = (c < o)
@@ -697,6 +797,16 @@ class NiftyCascadingBotEngine:
 
             if self.stage < 3:
                 return
+
+            if self.r3_high is not None and self.r3_low is not None:
+                if ltp >= self.r3_high:
+                    self.r3_high_touched = True
+                if ltp <= self.r3_low:
+                    self.r3_low_touched = True
+                if self.r3_is_red and ltp >= (self.r3_low + 50.0):
+                    self.plus50_touched = True
+                if (not self.r3_is_red) and ltp <= (self.r3_high - 50.0):
+                    self.minus50_touched = True
 
             if self.trades_today == 0 and not self.in_position:
                 if now.time() < datetime.time(9, 30):
@@ -767,6 +877,7 @@ class NiftyCascadingBotEngine:
         self.active_dir = direction
         self.active_lots = lots
         self.entry_price = p_entry
+        self.active_ltp = p_entry
         self.sl_price = sl_price
         self.target_price = tgt_price
 
@@ -892,7 +1003,13 @@ class NiftyCascadingBotEngine:
             "r2": {"high": self.r2_high, "low": self.r2_low},
             "r3": {
                 "high": self.r3_high, "low": self.r3_low, "mid": self.r3_mid,
-                "is_red": self.r3_is_red, "is_tall": self.r3_is_tall, "mid_touched": self.mid_touched
+                "is_red": self.r3_is_red, "is_tall": self.r3_is_tall, "mid_touched": self.mid_touched,
+                "plus50_lvl": round(self.r3_low + 50.0, 2) if self.r3_low is not None else None,
+                "minus50_lvl": round(self.r3_high - 50.0, 2) if self.r3_high is not None else None,
+                "plus50_touched": self.plus50_touched,
+                "minus50_touched": self.minus50_touched,
+                "r3_high_touched": self.r3_high_touched,
+                "r3_low_touched": self.r3_low_touched
             },
             "trades_today": self.trades_today,
             "in_position": self.in_position,
@@ -900,11 +1017,12 @@ class NiftyCascadingBotEngine:
             "spot_reversal_level": self.spot_reversal_level,
             "active_trade": {
                 "symbol": self.active_symbol, "direction": self.active_dir, "lots": self.active_lots,
-                "entry": self.entry_price, "sl": self.sl_price, "target": self.target_price
+                "entry": self.entry_price, "ltp": self.active_ltp or self.entry_price, "sl": self.sl_price, "target": self.target_price
             } if self.in_position else None,
             "realized_pnl": self.realized_pnl,
             "unrealized_pnl": self.unrealized_pnl if self.in_position else 0.0,
             "positions_book": self.positions_book,
+            "orders_book": self.orders_book,
             "paper_positions_book": self.paper_positions_book,
             "logs": self.logs
         }
@@ -1104,8 +1222,8 @@ def api_manual_order(req: ManualOrderRequest):
     bot_engine.save_state()
     return bot_engine.snapshot()
 
-@app.post("/api/positions/refresh")
-def api_refresh_positions():
+@app.post("/api/positions/only")
+def api_refresh_positions_only():
     if broker_adapter.client and broker_adapter.connected:
         live_rows = broker_adapter.fetch_positions()
         bot_engine.positions_book = live_rows
@@ -1117,8 +1235,58 @@ def api_refresh_positions():
                 r["ltp"] = ltp
                 r["pnl"] = round((ltp - r["avg_price"]) * r["net_qty"], 2)
         bot_engine.unrealized_pnl = round(sum(r["pnl"] for r in bot_engine.positions_book if r["net_qty"] != 0), 2)
+    return bot_engine.snapshot()
+
+@app.post("/api/positions/refresh")
+def api_refresh_positions():
+    if broker_adapter.client and broker_adapter.connected:
+        live_rows = broker_adapter.fetch_positions()
+        bot_engine.positions_book = live_rows
+        bot_engine.orders_book = broker_adapter.fetch_orders()
+        bot_engine.unrealized_pnl = round(sum(r["pnl"] for r in live_rows if r["net_qty"] != 0), 2)
+    else:
+        for r in bot_engine.positions_book:
+            if r["net_qty"] != 0:
+                ltp = broker_adapter.get_ltp(r["symbol"])
+                r["ltp"] = ltp
+                r["pnl"] = round((ltp - r["avg_price"]) * r["net_qty"], 2)
+        bot_engine.unrealized_pnl = round(sum(r["pnl"] for r in bot_engine.positions_book if r["net_qty"] != 0), 2)
     bot_engine.save_state()
     return bot_engine.snapshot()
+
+@app.post("/api/orders/modify")
+def api_modify_order(req: ModifyOrderRequest):
+    if not broker_adapter.client or not broker_adapter.connected:
+        raise HTTPException(status_code=400, detail="Connect Kotak Neo first.")
+    otype = req.order_type.strip().upper()
+    px = str(round(req.price, 1)) if otype in ("L", "SL") else "0"
+    trig = str(round(req.trigger_price, 1)) if otype in ("SL", "SL-M") else "0"
+    try:
+        res = broker_adapter.client.modify_order(
+            order_id=str(req.order_id), price=px, order_type=otype,
+            quantity=str(int(req.quantity)), validity="DAY", trigger_price=trig,
+        )
+        bot_engine.add_log(f"[LIVE MODIFY] Ord #{req.order_id} ({otype}) Qty={req.quantity} Trig={trig} Px={px} -> {res}", "SUCCESS")
+        bot_engine.orders_book = broker_adapter.fetch_orders()
+        bot_engine.positions_book = broker_adapter.fetch_positions()
+        bot_engine.save_state()
+        return bot_engine.snapshot()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Modify failed: {str(e)}")
+
+@app.post("/api/orders/cancel/{order_id}")
+def api_cancel_order(order_id: str):
+    if not broker_adapter.client or not broker_adapter.connected:
+        raise HTTPException(status_code=400, detail="Connect Kotak Neo first.")
+    try:
+        res = broker_adapter.client.cancel_order(order_id=str(order_id))
+        bot_engine.add_log(f"[LIVE CANCEL] Ord #{order_id} -> {res}", "WARN")
+        bot_engine.orders_book = broker_adapter.fetch_orders()
+        bot_engine.positions_book = broker_adapter.fetch_positions()
+        bot_engine.save_state()
+        return bot_engine.snapshot()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Cancel failed: {str(e)}")
 
 @app.post("/api/reset-day")
 def api_reset_day():
