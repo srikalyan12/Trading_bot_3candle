@@ -21,6 +21,8 @@ export default function App() {
   const [t2Risk, setT2Risk] = useState(11500);
   const [mode, setMode] = useState("PAPER");
   const [error, setError] = useState("");
+  const [toast, setToast] = useState(null);
+  const [lastToastId, setLastToastId] = useState(0);
   const [loading, setLoading] = useState(false);
 
   const [optionChain, setOptionChain] = useState([]);
@@ -66,6 +68,25 @@ export default function App() {
       if (ws) ws.close();
     };
   }, []);
+
+  useEffect(() => {
+    if (state && state.last_order_toast && state.last_order_toast.id !== lastToastId) {
+      setLastToastId(state.last_order_toast.id);
+      setToast(state.last_order_toast);
+    }
+  }, [state, lastToastId]);
+
+  useEffect(() => {
+    if (error) {
+      setToast({ id: Date.now(), level: "ERROR", msg: error });
+    }
+  }, [error]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 6000);
+    return () => clearTimeout(t);
+  }, [toast]);
 
   const fetchOptionChain = async (showSpinner = false) => {
     if (showSpinner) setChainLoading(true);
@@ -247,8 +268,11 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Manual order failed");
       setState(data);
+      const tMsg = (data.last_order_toast && data.last_order_toast.msg) || `ORDER PLACED: ${ord.side} ${ord.lots}L ${ord.symbol} [${ord.order_type}]`;
+      setToast({ id: Date.now(), level: "SUCCESS", msg: tMsg });
     } catch (err) {
       setError(err.message);
+      setToast({ id: Date.now(), level: "ERROR", msg: `ORDER FAILED: ${err.message}` });
     }
   };
 
@@ -269,7 +293,11 @@ export default function App() {
       if (!res.ok) throw new Error(data.detail || "Modify failed");
       setState(data);
       setModOrder(null);
-    } catch (err) { setError(err.message); }
+      setToast({ id: Date.now(), level: "SUCCESS", msg: `ORDER MODIFIED: #${modOrder.order_id} (${modOrder.order_type})` });
+    } catch (err) {
+      setError(err.message);
+      setToast({ id: Date.now(), level: "ERROR", msg: `MODIFY FAILED: ${err.message}` });
+    }
   };
 
   const handleCancelOrder = async (orderId) => {
@@ -279,7 +307,11 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Cancel failed");
       setState(data);
-    } catch (err) { setError(err.message); }
+      setToast({ id: Date.now(), level: "SUCCESS", msg: `ORDER CANCELLED: #${orderId}` });
+    } catch (err) {
+      setError(err.message);
+      setToast({ id: Date.now(), level: "ERROR", msg: `CANCEL FAILED: ${err.message}` });
+    }
   };
 
   if (!state) {
@@ -313,6 +345,38 @@ export default function App() {
 
   return (
     <div style={s.page}>
+      {toast && (
+        <div
+          style={{
+            position: "fixed",
+            top: "18px",
+            right: "20px",
+            zIndex: 9999,
+            maxWidth: "420px",
+            backgroundColor: toast.level === "SUCCESS" ? "#064e3b" : "#7f1d1d",
+            border: `1px solid ${toast.level === "SUCCESS" ? "#10b981" : "#ef4444"}`,
+            color: "#fff",
+            padding: "12px 16px",
+            borderRadius: "10px",
+            boxShadow: "0 10px 25px rgba(0,0,0,0.55)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+            fontSize: "13px",
+            fontWeight: "600",
+          }}
+        >
+          <span>{toast.level === "SUCCESS" ? "✓ " : "✕ "}{toast.msg}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            style={{ background: "none", border: "none", color: "#fff", cursor: "pointer", fontWeight: "800", fontSize: "14px" }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
       <header style={s.topBar}>
         <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
           <div>

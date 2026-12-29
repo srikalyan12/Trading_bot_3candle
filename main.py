@@ -619,6 +619,7 @@ class NiftyCascadingBotEngine:
         self.fixed_sl_pts: Optional[float] = None
         self.positions_book: List[Dict[str, Any]] = []
         self.orders_book: List[Dict[str, Any]] = []
+        self.last_order_toast: Optional[Dict[str, Any]] = None
         self.paper_positions_book: List[Dict[str, Any]] = []
         self.logs: List[Dict[str, str]] = []
 
@@ -1023,6 +1024,7 @@ class NiftyCascadingBotEngine:
             "unrealized_pnl": self.unrealized_pnl if self.in_position else 0.0,
             "positions_book": self.positions_book,
             "orders_book": self.orders_book,
+            "last_order_toast": self.last_order_toast,
             "paper_positions_book": self.paper_positions_book,
             "logs": self.logs
         }
@@ -1201,6 +1203,7 @@ def api_manual_order(req: ManualOrderRequest):
                     "net_qty": delta_qty, "avg_price": fill_px, "ltp": ltp, "pnl": 0.0, "status": "OPEN"
                 })
             bot_engine.add_log(f"[PAPER MANUAL {side}] {sym} | {req.lots}L ({qty} qty) @ ₹{fill_px} -> {oid}", "SUCCESS")
+            bot_engine.last_order_toast = {"id": int(time.time()*1000), "level": "SUCCESS", "msg": f"SIM ORDER PLACED: {side} {req.lots}L {sym} @ ₹{fill_px}"}
     else:
         tx = "B" if side == "BUY" else "S"
         px = str(round(req.price, 1)) if otype in ("L", "SL") else "0"
@@ -1210,13 +1213,19 @@ def api_manual_order(req: ManualOrderRequest):
             quantity=str(qty), validity="DAY", trading_symbol=sym, transaction_type=tx,
             trigger_price=trig
         )
-        bot_engine.add_log(
-            f"[LIVE {otype} {side}] {sym} | {req.lots}L ({qty} qty)"
-            + (f" Trig=₹{trig}" if otype in ("SL", "SL-M") else "")
-            + (f" Px=₹{px}" if otype in ("L", "SL") else "")
-            + f" -> Kotak Resp: {res}",
-            "SUCCESS"
-        )
+        is_ok = isinstance(res, dict) and str(res.get("stat", "")).lower() == "ok"
+        oid = res.get("nOrdNo", "") if isinstance(res, dict) else ""
+        err_msg = (res.get("errMsg") or res.get("message") or str(res)) if isinstance(res, dict) else str(res)
+        if is_ok:
+            msg_txt = f"ORDER PLACED: {side} {req.lots}L {sym} [{otype}] | Kotak ID #{oid}"
+            bot_engine.last_order_toast = {"id": int(time.time()*1000), "level": "SUCCESS", "msg": msg_txt}
+            bot_engine.add_log(f"[LIVE {otype} {side}] {sym} | {req.lots}L ({qty} qty) -> Ord #{oid}", "SUCCESS")
+        else:
+            msg_txt = f"ORDER FAILED: {side} {sym} [{otype}] -> {err_msg}"
+            bot_engine.last_order_toast = {"id": int(time.time()*1000), "level": "ERROR", "msg": msg_txt}
+            bot_engine.add_log(msg_txt, "ERROR")
+            bot_engine.save_state()
+            raise HTTPException(status_code=400, detail=msg_txt)
         bot_engine.positions_book = broker_adapter.fetch_positions()
 
     bot_engine.save_state()
@@ -1267,6 +1276,7 @@ def api_modify_order(req: ModifyOrderRequest):
             quantity=str(int(req.quantity)), validity="DAY", trigger_price=trig,
         )
         bot_engine.add_log(f"[LIVE MODIFY] Ord #{req.order_id} ({otype}) Qty={req.quantity} Trig={trig} Px={px} -> {res}", "SUCCESS")
+        bot_engine.last_order_toast = {"id": int(time.time()*1000), "level": "SUCCESS", "msg": f"ORDER MODIFIED: #{req.order_id} -> {otype} (Trig ₹{trig} / Px ₹{px})"}
         bot_engine.orders_book = broker_adapter.fetch_orders()
         bot_engine.positions_book = broker_adapter.fetch_positions()
         bot_engine.save_state()
@@ -1281,6 +1291,7 @@ def api_cancel_order(order_id: str):
     try:
         res = broker_adapter.client.cancel_order(order_id=str(order_id))
         bot_engine.add_log(f"[LIVE CANCEL] Ord #{order_id} -> {res}", "WARN")
+        bot_engine.last_order_toast = {"id": int(time.time()*1000), "level": "SUCCESS", "msg": f"ORDER CANCELLED: #{order_id}"}
         bot_engine.orders_book = broker_adapter.fetch_orders()
         bot_engine.positions_book = broker_adapter.fetch_positions()
         bot_engine.save_state()
