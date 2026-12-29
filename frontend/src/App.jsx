@@ -18,12 +18,14 @@ export default function App() {
     proxy_url: "",
   });
   const [t1Risk, setT1Risk] = useState(8500);
-  const [t2Risk, setT2Risk] = useState(11500);
+  const [t2Risk, setT2Risk] = useState(12750);
   const [mode, setMode] = useState("PAPER");
   const [error, setError] = useState("");
   const [toast, setToast] = useState(null);
-  const [lastToastId, setLastToastId] = useState(0);
+  const [lastToastId, setLastToastId] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [upstoxToken, setUpstoxToken] = useState("");
+  const [upstoxLoading, setUpstoxLoading] = useState(false);
 
   const [optionChain, setOptionChain] = useState([]);
   const [chainLoading, setChainLoading] = useState(false);
@@ -70,7 +72,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (state && state.last_order_toast && state.last_order_toast.id !== lastToastId) {
+    if (!state || !state.last_order_toast) return;
+    if (lastToastId === null) {
+      setLastToastId(state.last_order_toast.id);
+      return;
+    }
+    if (state.last_order_toast.id !== lastToastId) {
       setLastToastId(state.last_order_toast.id);
       setToast(state.last_order_toast);
     }
@@ -146,6 +153,34 @@ export default function App() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleConnectUpstox = async (e) => {
+    e.preventDefault();
+    setError("");
+    setUpstoxLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/upstox/connect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ access_token: upstoxToken }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Upstox connection failed");
+      setState(data);
+      setUpstoxToken("");
+      setToast({ id: Date.now(), level: "SUCCESS", msg: "UPSTOX LIVE SPOT CONNECTED (NSE_INDEX|Nifty 50)" });
+    } catch (err) {
+      setError(err.message);
+      setToast({ id: Date.now(), level: "ERROR", msg: err.message });
+    } finally {
+      setUpstoxLoading(false);
+    }
+  };
+
+  const handleDisconnectUpstox = async () => {
+    const res = await fetch(`${API_BASE}/api/upstox/disconnect`, { method: "POST" });
+    setState(await res.json());
   };
 
   const handleLogout = async () => {
@@ -441,11 +476,29 @@ export default function App() {
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", marginBottom: "12px" }}>
               <div>
                 <label style={s.label}>Trade 1 Risk Budget (Rs)</label>
-                <input type="number" min={500} step={500} style={s.input} value={t1Risk} onChange={(e) => setT1Risk(Math.max(500, Number(e.target.value)))} />
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  style={s.input}
+                  value={t1Risk}
+                  onChange={(e) => {
+                    const clean = e.target.value.replace(/[^0-9]/g, "");
+                    setT1Risk(clean);
+                    const val = Number(clean) || 0;
+                    setT2Risk(val > 0 ? Math.round(val + val / 2) : 0);
+                  }}
+                  onBlur={() => {
+                    const safeT1 = Math.max(500, Number(t1Risk) || 8500);
+                    setT1Risk(safeT1);
+                    setT2Risk(Math.round(safeT1 + safeT1 / 2));
+                  }}
+                />
               </div>
               <div>
-                <label style={s.label}>Trade 2 Risk Budget (Rs)</label>
-                <input type="number" min={500} step={500} style={s.input} value={t2Risk} onChange={(e) => setT2Risk(Math.max(500, Number(e.target.value)))} />
+                <label style={s.label}>Trade 2 Risk (Auto: T1 + T1/2)</label>
+                <div style={{ ...s.input, backgroundColor: "#0d131f", color: "#38bdf8", fontWeight: "700", fontVariantNumeric: "tabular-nums", cursor: "default", userSelect: "none" }}>
+                  Rs.{Number(t2Risk || 0).toLocaleString("en-IN")}
+                </div>
               </div>
             </div>
 
@@ -592,7 +645,7 @@ export default function App() {
                   )}
                 </div>
               ) : (
-                <div style={s.emptyBox}>{state.day_done ? "Session Complete - No Open Bot Position." : "No Open Bot Position - Watching TradingView Spot Stream."}</div>
+                <div style={s.emptyBox}>{state.day_done ? "Session Complete - No Open Bot Position." : "No Open Bot Position - Watching Upstox Live Spot Stream."}</div>
               )}
 
               <div style={{ fontSize: "11px", fontWeight: "700", color: "#94a3b8", marginTop: "14px", marginBottom: "6px" }}>
@@ -932,6 +985,33 @@ export default function App() {
 
       {activeTab === "logs" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+          <div style={s.card}>
+            <div style={s.cardHeader}>
+              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                <h2 style={s.cardTitle}>Upstox Live Spot Data Feed (NSE:NIFTY 0-Delay)</h2>
+                <span style={state.upstox_connected ? s.pillGreen : s.pillMuted}>{state.upstox_connected ? "UPSTOX LIVE" : "DISCONNECTED"}</span>
+              </div>
+              {state.upstox_connected && (
+                <button type="button" onClick={handleDisconnectUpstox} style={s.btnDanger}>Disconnect Upstox</button>
+              )}
+            </div>
+            {state.upstox_connected ? (
+              <div style={{ backgroundColor: "rgba(16,185,129,0.1)", border: "1px solid #10b981", borderRadius: "8px", padding: "12px 16px" }}>
+                <strong style={{ color: "#10b981" }}>Connected to Upstox Official Market Feed (NSE_INDEX|Nifty 50)</strong>
+                <div style={{ fontSize: "12px", color: "#94a3b8", marginTop: "2px" }}>Streaming 0-delay Nifty 50 Spot &amp; exact 5-min OHLC candles for R1 / R2 / R3.</div>
+              </div>
+            ) : (
+              <form onSubmit={handleConnectUpstox} style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: "10px", alignItems: "end" }}>
+                <div>
+                  <label style={s.label}>Upstox Daily Access Token (Paste from Upstox Developer Portal &rarr; Generate Token)</label>
+                  <input type="password" style={s.input} placeholder="Paste Upstox Access Token..." value={upstoxToken} onChange={(e) => setUpstoxToken(e.target.value)} required />
+                </div>
+                <button type="submit" style={s.btnPrimary} disabled={upstoxLoading}>{upstoxLoading ? "Connecting..." : "Connect Upstox"}</button>
+              </form>
+            )}
+          </div>
+
+
           <div style={s.card}>
             <div style={s.cardHeader}>
               <h2 style={s.cardTitle}>Kotak Neo API Connection (Static IP: 45.196.196.73)</h2>

@@ -42,7 +42,7 @@ class LoginRequest(BaseModel):
 
 class ConfigRequest(BaseModel):
     t1_risk: float = 8500.0
-    t2_risk: float = 11500.0
+    t2_risk: float = 12750.0
     mode: str = "PAPER"
     armed: bool = True
 
@@ -60,6 +60,9 @@ class ModifyOrderRequest(BaseModel):
     quantity: int
     price: float = 0.0
     trigger_price: float = 0.0
+
+class UpstoxTokenRequest(BaseModel):
+    access_token: str
 
 class SimTickRequest(BaseModel):
     timestamp: str
@@ -104,50 +107,102 @@ class FiveMinCandleBuilder:
             self.c = ltp
 
 # =====================================================================
-# TRADINGVIEW NSE:NIFTY 1-SEC SCANNER FEED (FREE OFFICIAL NSE:NIFTY SPOT)
+# UPSTOX OFFICIAL REAL-TIME NSE_INDEX|Nifty 50 SPOT & 5-MIN OHLC FEED
 # =====================================================================
-class TradingViewSpotFeed:
+class UpstoxSpotFeed:
     def __init__(self, on_spot_tick_cb, on_candle_close_cb=None):
         self.on_spot_tick_cb = on_spot_tick_cb
         self.on_candle_close_cb = on_candle_close_cb
-        self.running = False
+        self.access_token = ""
         self.connected = False
-        self.last_tv_tick_mono = 0.0
+        self.running = False
+        self.last_upstox_tick_mono = 0.0
+        self.processed_bars = set()
 
-    def start(self):
-        if self.running:
-            return
-        self.running = True
-        threading.Thread(target=self._run_loop, daemon=True).start()
+    def connect(self, token: str) -> float:
+        import urllib.request, urllib.parse
+        tok = token.strip()
+        if not tok:
+            raise HTTPException(status_code=400, detail="Upstox Access Token is required.")
+        ltp_url = "https://api." + "upstox" + ".com" + "/v2/market-quote/ltp?instrument_key=" + urllib.parse.quote("NSE_INDEX|Nifty 50")
+        req = urllib.request.Request(ltp_url, headers={"Accept": "application/json", "Authorization": f"Bearer {tok}", "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"})
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                data = body.get("data", {})
+                first_val = next(iter(data.values()), {})
+                ltp = float(first_val.get("last_price") or 0.0)
+                if ltp <= 0:
+                    raise ValueError(f"Invalid LTP response: {body}")
+                self.access_token = tok
+                self.connected = True
+                self.last_upstox_tick_mono = time.monotonic()
+                if not self.running:
+                    self.running = True
+                    threading.Thread(target=self._run_loop, daemon=True).start()
+                return ltp
+        except Exception as e:
+            self.connected = False
+            raise HTTPException(status_code=401, detail=f"Upstox Token Failed: {str(e)}")
+
+    def disconnect(self):
+        self.connected = False
+        self.access_token = ""
+        self.processed_bars.clear()
 
     def _run_loop(self):
-        import urllib.request
-        scan_url = "https://" + "scanner." + "tradingview" + ".com/india/scan"
-        payload = json.dumps({"symbols": {"tickers": ["NSE:NIFTY"]}, "columns": ["close"]}).encode("utf-8")
-        headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+        import urllib.request, urllib.parse
+        from zoneinfo import ZoneInfo
+        ist = ZoneInfo("Asia/Kolkata")
+        ltp_url = "https://api." + "upstox" + ".com" + "/v2/market-quote/ltp?instrument_key=" + urllib.parse.quote("NSE_INDEX|Nifty 50")
+        candle_url = "https://api." + "upstox" + ".com" + "/v3/historical-candle/intraday/" + urllib.parse.quote("NSE_INDEX|Nifty 50") + "/minutes/5"
 
         while self.running:
+            if not self.connected or not self.access_token:
+                time.sleep(0.5)
+                continue
             t0 = time.monotonic()
+            headers = {"Accept": "application/json", "Authorization": f"Bearer {self.access_token}", "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"}
             try:
-                req = urllib.request.Request(scan_url, data=payload, headers=headers)
+                req = urllib.request.Request(ltp_url, headers=headers)
                 with urllib.request.urlopen(req, timeout=4) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
-                    rows = body.get("data", [])
-                    if rows and rows[0].get("d"):
-                        ltp = float(rows[0]["d"][0])
-                        if ltp > 0:
-                            if not self.connected:
-                                logger.info(f"TradingView NSE:NIFTY Scanner Feed Connected (LTP={ltp})")
-                            self.connected = True
-                            self.last_tv_tick_mono = time.monotonic()
-                            if self.on_spot_tick_cb:
-                                self.on_spot_tick_cb(datetime.datetime.now(), ltp, "TV_NIFTY")
+                    first_val = next(iter(body.get("data", {}).values()), {})
+                    ltp = float(first_val.get("last_price") or 0.0)
+                    now_ist = datetime.datetime.now(tz=ist).replace(tzinfo=None)
+                    if ltp > 0:
+                        self.last_upstox_tick_mono = time.monotonic()
+                        if self.on_spot_tick_cb:
+                            self.on_spot_tick_cb(now_ist, ltp, "UPSTOX_LIVE")
+
+                # Fetch exact completed 5-min OHLC bars from Upstox Intraday Candle API
+                req_c = urllib.request.Request(candle_url, headers=headers)
+                with urllib.request.urlopen(req_c, timeout=4) as resp_c:
+                    c_body = json.loads(resp_c.read().decode("utf-8"))
+                    candles = c_body.get("data", {}).get("candles", [])
+                    cur_bucket = now_ist.replace(minute=(now_ist.minute // 5) * 5, second=0, microsecond=0)
+                    today_str = now_ist.date().isoformat()
+                    for bar in reversed(candles):
+                        if len(bar) < 5:
+                            continue
+                        ts_str = str(bar[0])
+                        dt_bar = datetime.datetime.fromisoformat(ts_str).astimezone(ist).replace(tzinfo=None)
+                        if dt_bar.date().isoformat() != today_str:
+                            continue
+                        if dt_bar < cur_bucket and ts_str not in self.processed_bars:
+                            self.processed_bars.add(ts_str)
+                            if self.on_candle_close_cb:
+                                self.on_candle_close_cb(
+                                    dt_bar,
+                                    round(float(bar[1]), 2),
+                                    round(float(bar[2]), 2),
+                                    round(float(bar[3]), 2),
+                                    round(float(bar[4]), 2),
+                                )
             except Exception as e:
-                if self.connected:
-                    logger.warning(f"TradingView Scanner skip (using Kotak backup): {e}")
-                self.connected = False
+                logger.warning(f"Upstox feed warning: {e}")
             elapsed = time.monotonic() - t0
-            time.sleep(max(0.1, 1.0 - elapsed))
+            time.sleep(max(0.15, 1.0 - elapsed))
 
 # =====================================================================
 # KOTAK NEO ADAPTER (SUB-SECOND WS + GUARANTEED 1-SEC REST HEARTBEAT)
@@ -560,7 +615,7 @@ class NiftyCascadingBotEngine:
         self.candle_builder = FiveMinCandleBuilder(self.on_5min_candle_close)
         self.lot_size = 65
         self.t1_risk: float = 8500.0
-        self.t2_risk: float = 11500.0
+        self.t2_risk: float = 12750.0
         self.base_lots = 4
         self.rev_lots = 6
         self.mode = "PAPER"
@@ -570,8 +625,7 @@ class NiftyCascadingBotEngine:
         self.reset_day()
         self.load_state()
 
-        self.tv_feed = TradingViewSpotFeed(self.handle_live_tick, self.on_5min_candle_close)
-        self.tv_feed.start()
+        self.upstox_feed = UpstoxSpotFeed(self.handle_live_tick, self.on_5min_candle_close)
         self.broker.on_spot_tick_cb = self._handle_kotak_spot_backup
         self.broker.on_order_fill_cb = self.handle_live_order_fill
 
@@ -630,7 +684,7 @@ class NiftyCascadingBotEngine:
         logger.info(msg)
 
     def save_state(self):
-        skip = {"broker", "lock", "state_file", "candle_builder", "tv_feed"}
+        skip = {"broker", "lock", "state_file", "candle_builder", "upstox_feed"}
         payload = {k: v for k, v in self.__dict__.items() if k not in skip}
         with open(self.state_file, "w") as f:
             json.dump(payload, f, indent=2)
@@ -642,6 +696,13 @@ class NiftyCascadingBotEngine:
                     data = json.load(f)
                 self.__dict__.update(data)
                 self.add_log(f"Recovered state from {self.state_file} (Stage {self.stage}, Trades {self.trades_today})", "WARN")
+                saved_tok = data.get("upstox_access_token", "")
+                if saved_tok and data.get("upstox_token_date") == self.today_str:
+                    try:
+                        self.upstox_feed.connect(saved_tok)
+                        self.add_log("Recovered Upstox Live Spot session from state.", "SUCCESS")
+                    except Exception:
+                        pass
             except Exception as e:
                 logger.error(f"State load failed: {e}")
 
@@ -708,8 +769,8 @@ class NiftyCascadingBotEngine:
             self.on_option_exit_event("SL_HIT")
 
     def _handle_kotak_spot_backup(self, dt: datetime.datetime, ltp: float, source: str = "WS"):
-        # Only use Kotak Spot if TradingView NSE:NIFTY has not ticked in the last 3.5 seconds
-        if (time.monotonic() - self.tv_feed.last_tv_tick_mono) > 3.5:
+        # Use Kotak Spot automatically whenever Upstox is disconnected or silent > 3.5s
+        if not self.upstox_feed.connected or (time.monotonic() - self.upstox_feed.last_upstox_tick_mono) > 3.5:
             self.handle_live_tick(dt, ltp, f"KOTAK_{source}")
 
     def handle_live_tick(self, dt: datetime.datetime, ltp: float, source: str = "WS"):
@@ -973,6 +1034,9 @@ class NiftyCascadingBotEngine:
     def snapshot(self) -> Dict[str, Any]:
         return {
             "broker_connected": self.broker.connected,
+            "upstox_connected": self.upstox_feed.connected,
+            "upstox_token_date": self.today_str if self.upstox_feed.connected else "",
+            "upstox_access_token": self.upstox_feed.access_token if self.upstox_feed.connected else "",
             "ws_running": self.broker.ws_running,
             "poller_running": self.broker.poller_running,
             "ucc": self.broker.ucc,
@@ -1044,6 +1108,20 @@ def api_login(req: LoginRequest):
     res = broker_adapter.login(req)
     bot_engine.add_log(f"Kotak Neo Connected (UCC: {req.ucc}) | 1-Sec Active Fetcher + WS Started", "SUCCESS")
     return res
+
+@app.post("/api/upstox/connect")
+def api_upstox_connect(req: UpstoxTokenRequest):
+    ltp = bot_engine.upstox_feed.connect(req.access_token)
+    bot_engine.handle_live_tick(datetime.datetime.now(), ltp, "UPSTOX_LIVE")
+    bot_engine.add_log(f"Upstox Live Spot Connected (NSE_INDEX|Nifty 50 LTP={ltp})", "SUCCESS")
+    bot_engine.save_state()
+    return bot_engine.snapshot()
+
+@app.post("/api/upstox/disconnect")
+def api_upstox_disconnect():
+    bot_engine.upstox_feed.disconnect()
+    bot_engine.add_log("Upstox Live Spot Disconnected.", "WARN")
+    return bot_engine.snapshot()
 
 @app.post("/api/logout")
 def api_logout():
@@ -1227,6 +1305,7 @@ def api_manual_order(req: ManualOrderRequest):
             bot_engine.save_state()
             raise HTTPException(status_code=400, detail=msg_txt)
         bot_engine.positions_book = broker_adapter.fetch_positions()
+        bot_engine.orders_book = broker_adapter.fetch_orders()
 
     bot_engine.save_state()
     return bot_engine.snapshot()
