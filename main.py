@@ -189,7 +189,7 @@ class UpstoxSpotFeed:
                         dt_bar = datetime.datetime.fromisoformat(ts_str).astimezone(ist).replace(tzinfo=None)
                         if dt_bar.date().isoformat() != today_str:
                             continue
-                        if dt_bar < cur_bucket and ts_str not in self.processed_bars:
+                        if dt_bar < cur_bucket and now_ist.second >= 2 and ts_str not in self.processed_bars:
                             self.processed_bars.add(ts_str)
                             if self.on_candle_close_cb:
                                 self.on_candle_close_cb(
@@ -412,8 +412,7 @@ class KotakNeoAdapter:
             next_sym = self.get_option_symbol(next_k, opt_type)
             return atm, self.get_ltp(entry_sym, False), self.get_ltp(next_sym, True)
 
-        in_band = [k for k, px in ltp_map.items() if min_prem <= px <= max_prem]
-        chosen_k = min(in_band, key=lambda k: ltp_map[k]) if in_band else min(ltp_map.keys(), key=lambda k: abs(ltp_map[k] - min_prem))
+        chosen_k = min(ltp_map.keys(), key=lambda k: abs(ltp_map[k] - 260.0))
         p_entry = ltp_map[chosen_k]
 
         next_k = chosen_k + 50 if opt_type == "CE" else chosen_k - 50
@@ -779,7 +778,8 @@ class NiftyCascadingBotEngine:
         self.last_tick_time = dt.strftime("%H:%M:%S")
         self.last_tick_source = source
         self.tick_count += 1
-        self.candle_builder.update_tick(dt, ltp)
+        if source not in ("SIM", "UPSTOX_LIVE"):
+            self.candle_builder.update_tick(dt, ltp)
         self.on_spot_tick(dt, ltp)
         if source != "SIM":
             self._check_paper_option_sl_target()
