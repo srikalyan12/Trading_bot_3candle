@@ -536,29 +536,72 @@ class KotakNeoAdapter:
                 logger.error(f"Quote fetch error for {symbol}: {e}")
         return 212.0 if is_next_strike else 250.0
 
+    def _place_with_retry(self, label: str, **kwargs) -> str:
+        last_err = "Unknown broker error"
+        for attempt in range(1, 4):
+            try:
+                res = self.client.place_order(**kwargs)
+                if isinstance(res, dict) and str(res.get("stat", "")).lower() == "ok" and res.get("nOrdNo"):
+                    return str(res["nOrdNo"])
+                last_err = (res.get("errMsg") or res.get("message") or str(res)) if isinstance(res, dict) else str(res)
+            except Exception as e:
+                last_err = str(e)
+            logger.warning(f"[RETRY {attempt}/3] {label} failed: {last_err}")
+            if attempt < 3:
+                time.sleep(0.4)
+        raise RuntimeError(f"{label} rejected/failed after 3 attempts: {last_err}")
+
+    def get_order_fill_price(self, order_id: str, fallback: float) -> float:
+        if not order_id or not self.client or not self.connected:
+            return fallback
+        for _ in range(4):
+            try:
+                rep = self.client.order_report()
+                rows = rep if isinstance(rep, list) else (rep.get("data", []) if isinstance(rep, dict) else [])
+                for r in rows:
+                    if isinstance(r, dict) and str(r.get("nOrdNo", "")) == str(order_id):
+                        avg_p = float(r.get("avgPrc") or r.get("prc") or 0.0)
+                        if avg_p > 0:
+                            return round(avg_p, 2)
+            except Exception as e:
+                logger.debug(f"Fill price poll skip: {e}")
+            time.sleep(0.25)
+        return fallback
+
+    def get_live_net_qty(self, symbol: str) -> int:
+        if not self.client or not self.connected:
+            return 0
+        try:
+            for p in self.fetch_positions():
+                if p.get("symbol") == symbol:
+                    return int(p.get("net_qty", 0))
+        except Exception as e:
+            logger.warning(f"Live net_qty check warning ({symbol}): {e}")
+        return 0
+
     def place_market_buy(self, symbol: str, qty: int, mode: str) -> str:
         if mode == "PAPER" or not self.client:
             oid = f"PAPER_BUY_{int(time.time()*1000)}"
             logger.info(f"[PAPER] MARKET BUY {symbol} Qty={qty} -> {oid}")
             return oid
-        res = self.client.place_order(
+        return self._place_with_retry(
+            f"LIVE MKT BUY {symbol}",
             exchange_segment="nse_fo", product="MIS", price="0", order_type="MKT",
             quantity=str(qty), validity="DAY", trading_symbol=symbol, transaction_type="B"
         )
-        return str(res.get("nOrdNo", ""))
 
     def place_sl_sell(self, symbol: str, qty: int, trigger_price: float, mode: str) -> str:
-        limit_price = round(max(trigger_price - 2.0, 0.5), 1)
+        limit_price = max(round(trigger_price * 0.92, 1), 0.5)
         if mode == "PAPER" or not self.client:
             oid = f"PAPER_SL_{int(time.time()*1000)}"
             logger.info(f"[PAPER] SL SELL {symbol} Qty={qty} Trig={trigger_price} Lim={limit_price} -> {oid}")
             return oid
-        res = self.client.place_order(
+        return self._place_with_retry(
+            f"LIVE SL SELL {symbol}",
             exchange_segment="nse_fo", product="MIS", price=str(limit_price),
             trigger_price=str(trigger_price), order_type="SL",
             quantity=str(qty), validity="DAY", trading_symbol=symbol, transaction_type="S"
         )
-        return str(res.get("nOrdNo", ""))
 
     def place_limit_sell(self, symbol: str, qty: int, limit_price: float, mode: str) -> str:
         if mode == "PAPER" or not self.client:
@@ -599,9 +642,15 @@ class KotakNeoAdapter:
         if mode == "PAPER" or not self.client:
             logger.info(f"[PAPER] MARKET EXIT SELL {symbol} Qty={qty}")
             return
-        self.client.place_order(
+        live_qty = self.get_live_net_qty(symbol)
+        if live_qty <= 0:
+            logger.warning(f"[NAKED-SHORT GUARD] Skipped MKT SELL {symbol}: live net_qty={live_qty} <= 0.")
+            return
+        sell_qty = min(int(qty), live_qty)
+        self._place_with_retry(
+            f"LIVE MKT EXIT {symbol}",
             exchange_segment="nse_fo", product="MIS", price="0", order_type="MKT",
-            quantity=str(qty), validity="DAY", trading_symbol=symbol, transaction_type="S"
+            quantity=str(sell_qty), validity="DAY", trading_symbol=symbol, transaction_type="S"
         )
 
 # =====================================================================
@@ -926,12 +975,26 @@ class NiftyCascadingBotEngine:
         risk_per_lot = risk_pts * self.lot_size
         lots = max(1, int(math.ceil(risk_budget / risk_per_lot)))
         qty = lots * self.lot_size
+        try:
+            buy_oid = self.broker.place_market_buy(entry_sym, qty, self.mode)
+        except Exception as e:
+            self.day_done = True
+            self.armed = False
+            self.add_log(f"LIVE ENTRY ABORTED ({entry_sym}): {e}", "ERROR")
+            self.save_state()
+            return
+
+        if self.mode == "LIVE":
+            p_entry = self.broker.get_order_fill_price(buy_oid, p_entry)
         sl_price = round(p_entry - risk_pts, 1)
         tgt_price = round(p_entry + (2.0 * risk_pts), 1)
 
-        self.broker.place_market_buy(entry_sym, qty, self.mode)
-        self.sl_order_id = self.broker.place_sl_sell(entry_sym, qty, sl_price, self.mode)
-        self.tgt_order_id = None  # Monitored via 1-sec option LTP to avoid double-sell SPAN margin shortfall
+        try:
+            self.sl_order_id = self.broker.place_sl_sell(entry_sym, qty, sl_price, self.mode)
+        except Exception as e:
+            self.sl_order_id = None
+            self.add_log(f"CRITICAL SL PLACEMENT WARNING ({entry_sym}): {e}", "ERROR")
+        self.tgt_order_id = None
 
         self.in_position = True
         self.trades_today = trade_num
