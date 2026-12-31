@@ -180,16 +180,15 @@ class UpstoxSpotFeed:
                 with urllib.request.urlopen(req_c, timeout=4) as resp_c:
                     c_body = json.loads(resp_c.read().decode("utf-8"))
                     candles = c_body.get("data", {}).get("candles", [])
-                    cur_bucket = now_ist.replace(minute=(now_ist.minute // 5) * 5, second=0, microsecond=0)
                     today_str = now_ist.date().isoformat()
-                    for bar in reversed(candles):
+                    for bar in reversed(candles[1:]):
                         if len(bar) < 5:
                             continue
                         ts_str = str(bar[0])
                         dt_bar = datetime.datetime.fromisoformat(ts_str).astimezone(ist).replace(tzinfo=None)
                         if dt_bar.date().isoformat() != today_str:
                             continue
-                        if dt_bar < cur_bucket and now_ist.second >= 2 and ts_str not in self.processed_bars:
+                        if ts_str not in self.processed_bars:
                             self.processed_bars.add(ts_str)
                             if self.on_candle_close_cb:
                                 self.on_candle_close_cb(
@@ -822,6 +821,9 @@ class NiftyCascadingBotEngine:
             self.handle_live_tick(dt, ltp, f"KOTAK_{source}")
 
     def handle_live_tick(self, dt: datetime.datetime, ltp: float, source: str = "WS"):
+        if source != "SIM" and self.spot_ltp > 0 and abs(ltp - self.spot_ltp) > 300.0:
+            logger.warning(f"Ignored glitch spot tick {ltp} (prev={self.spot_ltp})")
+            return
         if source != "SIM":
             self._check_day_rollover(dt)
         self.last_tick_time = dt.strftime("%H:%M:%S")
