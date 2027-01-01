@@ -689,8 +689,10 @@ class NiftyCascadingBotEngine:
         self.r1_low: Optional[float] = None
         self.r2_high: Optional[float] = None
         self.r2_low: Optional[float] = None
+        self.r2_close: Optional[float] = None
         self.r3_high: Optional[float] = None
         self.r3_low: Optional[float] = None
+        self.r3_close: Optional[float] = None
         self.r3_mid: Optional[float] = None
         self.r3_is_red: bool = False
         self.r3_is_tall: bool = False
@@ -856,13 +858,13 @@ class NiftyCascadingBotEngine:
 
             elif self.stage == 1:
                 if c > self.r1_high or c < self.r1_low:
-                    self.r2_high, self.r2_low = h, l
+                    self.r2_high, self.r2_low, self.r2_close = h, l, c
                     self.stage = 2
                     self.add_log(f"Stage 2 (R2) Locked on Close ({c}): High={h}, Low={l}")
 
             elif self.stage == 2:
                 if c > self.r2_high or c < self.r2_low:
-                    self.r3_high, self.r3_low = h, l
+                    self.r3_high, self.r3_low, self.r3_close = h, l, c
                     self.r3_mid = round((h + l) / 2.0, 2)
                     self.r3_is_red = (c < o)
                     self.r3_is_tall = ((h - l) > 100.0)
@@ -1130,9 +1132,9 @@ class NiftyCascadingBotEngine:
             "day_high": None if self.day_high == -float("inf") else self.day_high,
             "day_low": None if self.day_low == float("inf") else self.day_low,
             "r1": {"high": self.r1_high, "low": self.r1_low},
-            "r2": {"high": self.r2_high, "low": self.r2_low},
+            "r2": {"high": self.r2_high, "low": self.r2_low, "close": self.r2_close},
             "r3": {
-                "high": self.r3_high, "low": self.r3_low, "mid": self.r3_mid,
+                "high": self.r3_high, "low": self.r3_low, "close": self.r3_close, "mid": self.r3_mid,
                 "is_red": self.r3_is_red, "is_tall": self.r3_is_tall, "mid_touched": self.mid_touched,
                 "plus50_lvl": round(self.r3_low + 50.0, 2) if self.r3_low is not None else None,
                 "minus50_lvl": round(self.r3_high - 50.0, 2) if self.r3_high is not None else None,

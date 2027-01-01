@@ -117,11 +117,17 @@ export default function AutoBotTab({
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "10px" }}>
                 <div style={state.stage >= 1 ? s.rangeActive : s.rangeBox}><div style={s.rangeTag}>R1 (09:15)</div><div style={s.rangeVal}>H: {state.r1.high ?? "--"}</div><div style={s.rangeVal}>L: {state.r1.low ?? "--"}</div></div>
-                <div style={state.stage >= 2 ? s.rangeActive : s.rangeBox}><div style={s.rangeTag}>R2 (BREAK 1)</div><div style={s.rangeVal}>H: {state.r2.high ?? "--"}</div><div style={s.rangeVal}>L: {state.r2.low ?? "--"}</div></div>
+                <div style={state.stage >= 2 ? s.rangeActive : s.rangeBox}>
+                  <div style={s.rangeTag}>R2 (BREAK 1)</div>
+                  <div style={s.rangeVal}>H: {state.r2.high ?? "--"}</div>
+                  <div style={s.rangeVal}>L: {state.r2.low ?? "--"}</div>
+                  <div style={{ ...s.rangeVal, color: "#38bdf8" }}>C: {state.r2.close ?? "--"}</div>
+                </div>
                 <div style={state.stage >= 3 ? s.rangeActive : s.rangeBox}>
                   <div style={s.rangeTag}>R3 {state.stage >= 3 ? (state.r3.is_red ? "(RED)" : "(GREEN)") : "(REF)"}</div>
                   <div style={s.rangeVal}>H: {state.r3.high ?? "--"}</div>
                   <div style={s.rangeVal}>L: {state.r3.low ?? "--"}</div>
+                  <div style={{ ...s.rangeVal, color: "#38bdf8" }}>C: {state.r3.close ?? "--"}</div>
                   {state.stage >= 3 && (
                     <div style={{ fontSize: "10.5px", marginTop: "6px", display: "flex", flexDirection: "column", gap: "3px" }}>
                       {!state.r3.is_tall && (
